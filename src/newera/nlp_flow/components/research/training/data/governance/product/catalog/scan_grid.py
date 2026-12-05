@@ -57,7 +57,7 @@ def _rules(image, minimum: int) -> list[Rule]:
     return [rule for rule in [*finished, *active] if rule.last - rule.first <= 16]
 
 
-def detect(image) -> tuple[list[tuple[list[Rule], list[Rule]]], bool]:
+def detect(image, *, recover=None) -> tuple[list, bool]:
     """Return complete grids and whether any candidate had incomplete structure."""
     from PIL import Image
 
@@ -93,10 +93,15 @@ def detect(image) -> tuple[list[tuple[list[Rule], list[Rule]]], bool]:
         ruled = all(len(neighbors[key]) == (len(cols) if key[0] == 0 else len(rows)) for key in component)
         spaced = all(right.at - left.at >= 14 for rules in (rows, cols) for left, right in zip(rules, rules[1:]))
         if not ruled or not spaced or height > 100 or width > 24 or height * width > 320:
-            incomplete = True
+            merged = recover(rows, cols) if recover else None
+            if merged is None:
+                incomplete = True
+            else:
+                grids.append(merged)
             continue
         grids.append((rows, cols))
-    grids.sort(key=lambda grid: (grid[0][0].at, grid[1][0].at))
+    grids.sort(key=lambda grid: (grid[0][0].at, grid[1][0].at) if isinstance(grid, tuple)
+               else (grid.rows[0], grid.columns[0]))
     return grids, incomplete
 
 
@@ -106,7 +111,8 @@ def erase(image, grids):
 
     cleaned = image.copy()
     draw = ImageDraw.Draw(cleaned)
-    for rows, cols in grids:
+    for grid in grids:
+        rows, cols = grid if isinstance(grid, tuple) else grid.rules
         for axis, rules in enumerate((rows, cols)):
             for rule in rules:
                 x0, y0, x1, y1 = rule.start, rule.first - 1, rule.end, rule.last + 1

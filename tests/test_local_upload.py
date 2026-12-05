@@ -393,3 +393,102 @@ def test_scanned_grid_with_existing_text_layer_preserves_native_page(workspace):
     assert parts[0]["source"]["method"] == "pdf_text"
     assert parts[0]["sample"] == "Source cover line"
     assert sum(part["source"]["method"] == "scan_grid" for part in parts) == 2
+
+
+def complex_raster_pdf(*styles):
+    from PIL import Image, ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.load_default(size=44)
+    except TypeError:
+        pytest.skip("scalable Pillow test font required")
+    pages = []
+    for style in styles:
+        image = Image.new("L", (1200, 850), 255)
+        draw = ImageDraw.Draw(image)
+        xs = [108, 408, 716, 1092]
+        top = 501 if style == "continuation-start" else 88
+        ys = [top + i * 92 for i in range(4)]
+        values = [["Material", "Yield", "Status"], ["Copper", "94", "Accepted"], ["Indigo", "87", "Pending"]]
+        if style == "continuation-end":
+            values = [values[0], ["Silver", "72", "Accepted"], ["Carbon", "71", "Pending"]]
+        if style == "prose":
+            values = [["First words", "Other words", "Status"], ["Copper", "High", "Accepted"], ["Indigo", "Low", "Pending"]]
+        if style not in {"aligned", "prose"}:
+            for y in ys:
+                draw.line((xs[0], y, xs[-1], y), fill=0, width=5)
+            for x in xs:
+                draw.line((x, ys[0], x, ys[-1]), fill=0, width=5)
+        for r, row in enumerate(values):
+            for c, value in enumerate(row):
+                draw.text((xs[c] + 20, ys[r] + 15), value, fill=0, font=font)
+        if style == "skew":
+            image = image.rotate(3, resample=Image.Resampling.BILINEAR, fillcolor=255)
+        pages.append(image)
+    result = BytesIO()
+    pages[0].save(result, format="PDF", save_all=True, append_images=pages[1:], resolution=144)
+    return result.getvalue()
+
+
+def test_advanced_scan_recovers_merged_aligned_and_skewed_tables(workspace):
+    client, _ = workspace
+    options = {**scan_options(client), "advanced_tables": True}
+    aligned = file("aligned.pdf", complex_raster_pdf("aligned", "prose"))
+    merged = file("merged.pdf", scanned_tables_pdf(partial=True))
+    skewed = file("skewed.pdf", complex_raster_pdf("skew"))
+    plan, pending = stage(client, files=[aligned, merged, skewed], pdf_options=options)
+    changes = {item["name"]: item for item in plan["changes"]}
+    inferred, = [part for part in changes["aligned.pdf"]["extractions"] if part["source"].get("layout") == "aligned"]
+    assert inferred["source"]["page"] == 1
+    assert inferred["preview_rows"][1][1] == "94"
+    assert "aligned_table_review" in changes["aligned.pdf"]["page_report"][0]["warnings"]
+    assert changes["aligned.pdf"]["page_report"][1]["tables"] == 0
+    span, = [part for part in changes["merged.pdf"]["extractions"] if part["source"].get("layout") == "merged"]
+    assert span["preview_spans"][0][0]["column_span"] == 2
+    assert span["preview_spans"][0][1]["covered_by"] == [1, 1]
+    rectified, = [part for part in changes["skewed.pdf"]["extractions"] if part["source"].get("table")]
+    assert rectified["source"]["deskew_degrees"] == pytest.approx(-3, abs=0.5)
+    assert len(rectified["source"]["quad"]) == 4
+
+    receipt = checked(post(client, "apply", **pending))
+    records = [row["record_id"] for row in receipt["records"] if "&table=" in row["source"]]
+    hits = checked(client.post("/v1/query/preview", json={"dataset_id": "lab", "record_ids": records,
+                                   "query": "Copper", "document_kind": "complex_scan"}))["hits"]
+    assert {hit["record_stable_id"] for hit in hits} == set(records)
+    skew_id = next(row["record_id"] for row in receipt["records"] if row["source"] == "skewed.pdf#page=1&table=1")
+    pack = checked(client.post("/v1/query/table/evidence",
+                              json={"dataset_id": "lab", "record_id": skew_id, "cells": [[2, 2]]}))
+    cell, = pack["cells"]
+    assert cell["text"] == "94" and len(cell["quad"]) == 4 and cell["quad"][0][1] != cell["quad"][1][1]
+    checked(post(client, "review", files=[aligned], pdf_options=scan_options(client)), 422)
+
+
+def test_adjacent_table_candidates_and_cross_page_evidence(workspace):
+    client, _ = workspace
+    options = {**scan_options(client), "advanced_tables": True}
+    pdf = file("continued.pdf", complex_raster_pdf("continuation-start", "continuation-end"))
+    plan, payload = stage(client, files=[pdf], pdf_options=options)
+    assert plan["changes"][0]["continuation_candidates"] == [
+        {"previous": "continued.pdf#page=1&table=1", "following": "continued.pdf#page=2&table=1"}
+    ]
+    receipt = checked(post(client, "apply", **payload))
+    first, second = [row["record_id"] for row in receipt["records"] if "&table=" in row["source"]]
+    request = {"dataset_id": "lab", "record_id": first}
+    result = checked(client.post("/v1/query/table", json={**request, "record_ids": [first, second]}))
+    assert result["continuations"] == [{"record_id": second, "page": 2, "table": 1,
+                                       "basis": "adjacent_page_repeated_header"}]
+    assert checked(client.post("/v1/query/table", json={**request, "record_ids": [first]}))["continuations"] == []
+    sections = [{"record_id": second, "cells": [[2, 2]]}, {"record_id": first, "cells": [[2, 2]]}]
+    pack = checked(client.post("/v1/query/table/evidence", json={"dataset_id": "lab", "sections": sections}))
+    assert pack["schema"] == "newera-multi-page-cells-v1"
+    assert [(part["source"]["page"], part["cells"][0]["text"]) for part in pack["sections"]] == [(1, "94"), (2, "72")]
+    verify = "/v1/query/verify-evidence-pack"
+    descriptor = {"dataset_id": "lab", "record_ids": [first, second], "pack": pack}
+    assert checked(client.post(verify, json=descriptor))["verified_cells"] == 2
+    checked(client.post(verify, json={**descriptor, "record_ids": [first]}), 403)
+    tampered = json.loads(json.dumps(descriptor))
+    tampered["pack"]["sections"][1]["source"]["page"] = 1
+    checked(client.post(verify, json=tampered), 403)
+    _, revoke = stage(client, withdraw=["continued.pdf"])
+    checked(post(client, "apply", **revoke))
+    checked(client.post(verify, json=descriptor), 403)

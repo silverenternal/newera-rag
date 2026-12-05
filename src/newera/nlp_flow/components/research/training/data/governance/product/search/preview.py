@@ -15,6 +15,7 @@ from ...provenance.identity import canonical_json
 from ...policy.contract import Purpose, decide_access, local_reviewer_id
 from ...runtime.store import GovernanceStore
 from ..catalog.scoped_snapshot import scoped_catalog
+from ..catalog.table_layout import adjacent_sections
 from . import preview_ranking
 from .symbol import validate_included_record_ids
 
@@ -69,6 +70,10 @@ def authorized_chunks(root: Path, database: Path, dataset: str, record_ids: list
             raise PermissionError("audit scope changed during CPU preview")
 
 
+def _complex_source(source: dict) -> bool:
+    return source.get("method") == "scan_grid" and bool(source.get("layout") or source.get("deskew_degrees"))
+
+
 def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     start = monotonic()
     if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context",
@@ -86,7 +91,7 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     aliases = request.get("query_aliases", [])
     per_record = request.get("max_per_record")
     suppress_overlap = request.get("suppress_overlap", False)
-    if (document_kind not in ("all", "pdf_text", "tesseract", "pdfplumber", "scan_grid", "table")
+    if (document_kind not in ("all", "pdf_text", "tesseract", "pdfplumber", "scan_grid", "table", "complex_scan")
             or type(contextual) is not bool or type(suppress_overlap) is not bool
             or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
             or not isinstance(aliases, list) or len(aliases) > 3
@@ -108,7 +113,10 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     with authorized_chunks(root, database, dataset, record_ids) as (store, generation, chunks, scope):
         if document_kind != "all":
             methods = {"pdfplumber", "scan_grid"} if document_kind == "table" else {document_kind}
-            chunks = [row for row in chunks if row["citation"].get("document_source", {}).get("method") in methods]
+            if document_kind == "complex_scan":
+                chunks = [row for row in chunks if _complex_source(row["citation"].get("document_source", {}))]
+            else:
+                chunks = [row for row in chunks if row["citation"].get("document_source", {}).get("method") in methods]
         supplemental = None
         matches: dict[str, dict] = {}
         if mode == "text":
@@ -173,40 +181,86 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                           **({"lookup": matches[key]} if key in matches else {}),
                           **({"context": contexts[key]} if key in contexts else {})} for key in keys]}
 
-def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
+
+def reconstruct_table(store, dataset: str, record_id: str, chunks: list[dict]) -> dict:
     """Reconstruct one authorized table from the original, overlapping chunks."""
-    if set(body) != {"dataset_id", "record_id"} or not isinstance(body["dataset_id"], str):
+    chunks.sort(key=lambda row: row["start_char"])
+    source = chunks[0]["citation"].get("document_source", {}) if chunks else {}
+    if source.get("method") not in {"pdfplumber", "scan_grid"} or "table" not in source:
+        raise ValueError("record is not an extracted table")
+    text = ""
+    for row in chunks:
+        start, end = row["start_char"], row["end_char"]
+        if start > len(text) or end - start != len(row["content"]):
+            raise PermissionError("table source does not form a contiguous record")
+        overlap = min(len(text), end) - start
+        if text[start:start + overlap] != row["content"][:overlap]:
+            raise PermissionError("table chunk overlap does not match the record")
+        text += row["content"][overlap:]
+    manifest, = store.searchable_records({dataset}, record_ids=[record_id])
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    if sha != manifest["content_sha256"] or len(text.encode()) > 16 * 1024:
+        raise PermissionError("table content does not match the source digest")
+    rows = list(csv.reader(StringIO(text, newline="")))
+    if len(rows) != source["rows"] or max(map(len, rows), default=0) != source["columns"]:
+        raise PermissionError("table structure does not match the source")
+    locations = manifest.get("table_cells")
+    layout_sha = source.get("cell_layout_sha256")
+    if locations is not None or layout_sha is not None:
+        if (not isinstance(locations, list) or len(locations) != len(rows)
+                or any(not isinstance(line, list) or len(line) != len(row)
+                       for line, row in zip(locations, rows))
+                or hashlib.sha256(canonical_json(locations)).hexdigest() != layout_sha):
+            raise PermissionError("table cell geometry does not match the source")
+    return {"schema": "newera-table-evidence-v1", "source": source, "cell_locations": locations,
+            "citation": chunks[0]["citation"], "rows": rows, "content_sha256": sha}
+
+
+def _table_document(citation: dict) -> str:
+    return (citation.get("record_id") or "").rsplit("#page=", 1)[0]
+
+
+def _continuations(store, dataset: str, target: dict, record_id: str, chunks: list[dict]) -> list[dict]:
+    """Find plausible adjacent scanned sections without joining their records."""
+    source = target["source"]
+    if source.get("bbox_units") != "page_fraction" or not target["rows"]:
+        return []
+    groups = defaultdict(list)
+    for chunk in chunks:
+        citation = chunk["citation"]
+        candidate = citation.get("document_source", {})
+        if (chunk["record_stable_id"] != record_id and _table_document(citation) == _table_document(target["citation"])
+                and candidate.get("method") == "scan_grid" and candidate.get("bbox_units") == "page_fraction"
+                and candidate.get("columns") == source["columns"] and len(candidate.get("bbox", [])) == 4
+                and abs(candidate["page"] - source["page"]) == 1):
+            groups[chunk["record_stable_id"]].append(chunk)
+    matches = defaultdict(list)
+    for candidate_id, candidates in sorted(groups.items()):
+        neighbor = candidates[0]["citation"]["document_source"]
+        before, after = sorted((source, neighbor), key=lambda item: item["page"])
+        if (before["bbox"][3] < 0.72 or after["bbox"][1] > 0.28
+                or any(abs(source["bbox"][i] - neighbor["bbox"][i]) > 0.07 for i in (0, 2))):
+            continue
+        table = reconstruct_table(store, dataset, candidate_id, candidates)
+        previous, following = (target, table) if source["page"] < neighbor["page"] else (table, target)
+        if adjacent_sections(previous["source"], previous["rows"][0], previous["cell_locations"],
+                             following["source"], following["rows"][0], following["cell_locations"]):
+            matches[neighbor["page"]].append({"record_id": candidate_id, "page": neighbor["page"],
+                                              "table": neighbor["table"], "basis": "adjacent_page_repeated_header"})
+    return [candidates[0] for _, candidates in sorted(matches.items()) if len(candidates) == 1]
+
+
+def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
+    if (set(body) - {"dataset_id", "record_id", "record_ids"}
+            or not isinstance(body.get("dataset_id"), str)):
         raise ValueError("provide a dataset and table record ID")
-    dataset = body["dataset_id"]
-    records = validate_included_record_ids([body["record_id"]])
-    with authorized_chunks(root, database, dataset, records) as (store, _, chunks, _):
-        chunks.sort(key=lambda row: row["start_char"])
-        source = chunks[0]["citation"].get("document_source", {}) if chunks else {}
-        if source.get("method") not in {"pdfplumber", "scan_grid"} or "table" not in source:
-            raise ValueError("record is not an extracted table")
-        text = ""
-        for row in chunks:
-            start, end = row["start_char"], row["end_char"]
-            if start > len(text) or end - start != len(row["content"]):
-                raise PermissionError("table source does not form a contiguous record")
-            overlap = min(len(text), end) - start
-            if text[start:start + overlap] != row["content"][:overlap]:
-                raise PermissionError("table chunk overlap does not match the record")
-            text += row["content"][overlap:]
-        manifest, = store.searchable_records({dataset}, record_ids=records)
-        sha = hashlib.sha256(text.encode()).hexdigest()
-        if sha != manifest["content_sha256"] or len(text.encode()) > 16 * 1024:
-            raise PermissionError("table content does not match the source digest")
-        rows = list(csv.reader(StringIO(text, newline="")))
-        if len(rows) != source["rows"] or max(map(len, rows), default=0) != source["columns"]:
-            raise PermissionError("table structure does not match the source")
-        locations = manifest.get("table_cells")
-        layout_sha = source.get("cell_layout_sha256")
-        if locations is not None or layout_sha is not None:
-            if (not isinstance(locations, list) or len(locations) != len(rows)
-                    or any(not isinstance(line, list) or len(line) != len(row)
-                           for line, row in zip(locations, rows))
-                    or hashlib.sha256(canonical_json(locations)).hexdigest() != layout_sha):
-                raise PermissionError("table cell geometry does not match the source")
-        return {"schema": "newera-table-evidence-v1", "source": source, "cell_locations": locations,
-                "citation": chunks[0]["citation"], "rows": rows, "content_sha256": sha}
+    dataset, record_id = body["dataset_id"], body.get("record_id")
+    requested = validate_included_record_ids([record_id])
+    selection = validate_included_record_ids(body["record_ids"]) if "record_ids" in body else requested
+    if record_id not in selection:
+        raise ValueError("table is outside the selected scope")
+    with authorized_chunks(root, database, dataset, selection) as (store, _, chunks, _):
+        table = reconstruct_table(store, dataset, record_id, [row for row in chunks if row["record_stable_id"] == record_id])
+        if "record_ids" in body:
+            table["continuations"] = _continuations(store, dataset, table, record_id, chunks)
+        return table

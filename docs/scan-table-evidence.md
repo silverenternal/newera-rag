@@ -41,6 +41,6 @@ Research and cross-query evaluation sit alongside this flow. Hybrid index public
 
 ## Supported input
 
-Scanned structure covers complete, axis-aligned ruled grids. Merged cells, borderless layouts, severe skew and tables continued across pages require separate review. Page OCR remains available for those cases. Numeric or high-stakes values should be checked against the original scan. Verification confirms the current authorization and consistency of the stored extraction and reference. It does not independently judge OCR accuracy.
+Standard scan mode handles complete, axis-aligned ruled grids. [Complex scan mode](complex-table-evidence.md) adds bounded deskew, rectangular merges, aligned borderless candidates and evidence across proposed continuation pages. Page OCR remains available for those cases. Numeric or high-stakes values should be checked against the original scan. Verification confirms the current authorization and consistency of the stored extraction and reference. It does not independently judge OCR accuracy.
 
 Coordinates are relative to the rendered page for scans and measured in top-left PDF points for native tables. The PDF stays in local request memory. The catalog stores extracted text, structure and provenance. Existing upload and time bounds apply. A scanned grid is capped at 320 cells, and a PDF at 32 extracted tables.

@@ -37,7 +37,7 @@ In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON fi
 
 Register a local-review collection with `newera-governance --workspace "$PWD" register-local --dataset lab-notes`. Open **接入本地资料** in the authenticated browser interface to add text, source code, and PDFs, including scanned documents with ruled tables. Review the extracted pages, tables and proposed changes, then search the committed batch and verify or download its evidence. Install the `pdf` extra for PDF text, `pdf-layout` for digital table extraction, or `pdf-scan` for scanned grids. OCR uses Poppler, Tesseract and locally installed language data. Existing references are retired when their content is replaced or explicitly withdrawn.
 
-See the [document evidence workflow](docs/document-evidence.md), [scanned tables and cell references](docs/scan-table-evidence.md), and [local ingestion setup](docs/local-ingestion.md).
+See the [document evidence workflow](docs/document-evidence.md), [scanned tables and cell references](docs/scan-table-evidence.md), [complex tables and cross-page evidence](docs/complex-table-evidence.md), and [local ingestion setup](docs/local-ingestion.md).
 
 ## CPU evidence preview
 

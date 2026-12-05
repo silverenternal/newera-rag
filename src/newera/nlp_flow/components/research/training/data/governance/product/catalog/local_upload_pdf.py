@@ -7,7 +7,7 @@ import resource
 import subprocess
 import sys
 
-from newera.nlp_flow.components.research.training.data.governance.product.catalog import scan_grid
+from newera.nlp_flow.components.research.training.data.governance.product.catalog import complex_scan, scan_grid
 
 
 def _render(raw: bytes, page: int) -> bytes:
@@ -18,10 +18,13 @@ def _render(raw: bytes, page: int) -> bytes:
     ).stdout
 
 
-def _words(image: bytes, languages: list[str]) -> tuple[list[scan_grid.Word], tuple[int, int]]:
+def _words(image: bytes, languages: list[str], *, sparse: bool = False) -> tuple[list[scan_grid.Word], tuple[int, int]]:
     environment = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+    command = ["tesseract", "stdin", "stdout", "-l", "+".join(languages)]
+    if sparse:
+        command.extend(("--psm", "11"))
     tsv = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "+".join(languages), "tsv"],
+        [*command, "tsv"],
         input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=6, env=environment,
     ).stdout.decode()
     words = []
@@ -46,55 +49,91 @@ def _serialize(rows):
 
 
 def _scanned(raw: bytes, number: int, languages: list[str], detect_tables: bool, remaining: int, *,
-             table_only: bool = False):
+             table_only: bool = False, advanced_tables: bool = False):
     raster = _render(raw, number)
     grids, warnings = [], []
+    correction = 0.0
     if detect_tables:
         from PIL import Image
 
         with Image.open(BytesIO(raster)) as rendered:
             grayscale = rendered.convert("L")
-        grids, incomplete = scan_grid.detect(grayscale)
+        if advanced_tables:
+            grayscale, correction = complex_scan.deskew(grayscale)
+        grids, incomplete = scan_grid.detect(grayscale, recover=complex_scan.merged_grid if advanced_tables else None)
         if incomplete:
             warnings.append("incomplete_scan_grid")
         if len(grids) > min(remaining, 8):
             warnings.append("some_tables_omitted")
         grids = grids[:min(remaining, 8)]
-        if grids:
+        if grids or correction:
             cleaned = BytesIO()
             scan_grid.erase(grayscale, grids).save(cleaned, "PNG")
             raster = cleaned.getvalue()
-        elif not warnings:
+        if not grids and not warnings and not advanced_tables:
             warnings.append("no_supported_scan_grid")
 
     source = {"method": "tesseract", "languages": languages, "page": number}
-    if table_only and not grids:
+    if table_only and not grids and not advanced_tables:
         return "", source, [], warnings
     words, size = _words(raster, languages)
+    if advanced_tables and not words:
+        words, size = _words(raster, languages, sparse=True)
     if words and all(size):
         boxes = [item.box for item in words]
         box = (min(box[0] for box in boxes), min(box[1] for box in boxes),
                max(box[2] for box in boxes), max(box[3] for box in boxes))
-        source.update(bbox=scan_grid.normalized_box(box, size), bbox_units="page_fraction",
+        source.update(complex_scan.source_geometry(box, size, correction), bbox_units="page_fraction",
                       mean_word_confidence=round(sum(word.confidence for word in words) / len(words), 1))
+        if correction:
+            source["deskew_degrees"] = correction
 
     parts = []
-    for index, grid in enumerate(grids if all(size) else [], 1):
-        rows, locations, ambiguous = scan_grid.cells(grid, words, size)
+    proposals = []
+    for grid in grids if all(size) else []:
+        if isinstance(grid, complex_scan.MergedGrid):
+            rows, locations, ambiguous = complex_scan.merged_cells(grid, words, size, correction)
+            box = (grid.columns[0], grid.rows[0], grid.columns[-1], grid.rows[-1])
+            has_spans = any((bottom - top, right - left) != (1, 1) for top, left, bottom, right in grid.spans)
+            layout = "merged" if has_spans else None
+        else:
+            rows, locations, ambiguous = scan_grid.cells(grid, words, size)
+            horizontal, vertical = grid
+            box = (vertical[0].at, horizontal[0].at, vertical[-1].at, horizontal[-1].at)
+            layout = None
+            if correction:
+                for line in locations:
+                    for location in line:
+                        x0, y0, x1, y1 = location["bbox"]
+                        geometry = complex_scan.source_geometry((x0 * size[0], y0 * size[1],
+                                                                 x1 * size[0], y1 * size[1]), size, correction)
+                        location.update(geometry)
+        proposals.append((rows, locations, ambiguous, complex_scan.source_geometry(box, size, correction), layout))
+    if advanced_tables and not grids and not incomplete and all(size):
+        proposals = [(rows, locations, 0, geometry, "aligned")
+                     for rows, locations, geometry in complex_scan.aligned_tables(words, size, correction)]
+        if proposals:
+            warnings.append("aligned_table_review")
+        else:
+            warnings.append("no_supported_scan_grid")
+
+    for index, (rows, locations, ambiguous, geometry, layout) in enumerate(proposals, 1):
         text = _serialize(rows)
-        if not any(cell for row in rows for cell in row) or len(text.encode()) > 16 * 1024:
+        if index > min(remaining, 8) or not any(cell for row in rows for cell in row) or len(text.encode()) > 16 * 1024:
             if "some_tables_omitted" not in warnings:
                 warnings.append("some_tables_omitted")
             continue
-        horizontal, vertical = grid
-        box = (vertical[0].at, horizontal[0].at, vertical[-1].at, horizontal[-1].at)
-        table = {"method": "scan_grid", "page": number, "table": index, "bbox": scan_grid.normalized_box(box, size),
+        table = {"method": "scan_grid", "page": number, "table": index, **geometry,
                  "bbox_units": "page_fraction", "rows": len(rows), "columns": len(rows[0]),
                  "languages": languages, "ambiguous_words": ambiguous}
+        if layout:
+            table["layout"] = layout
+        if correction:
+            table["deskew_degrees"] = correction
         parts.append({"text": text, "source": table, "locations": locations, "preview_rows": [row[:8] for row in rows[:4]]})
         if ambiguous and "unassigned_scan_words" not in warnings:
             warnings.append("unassigned_scan_words")
-        if any(location["mean_word_confidence"] is not None and location["mean_word_confidence"] < 70
+        if any(location.get("mean_word_confidence", 100) is not None and location.get("mean_word_confidence", 100) < 70
                for row in locations for location in row) and "low_confidence_scan_cells" not in warnings:
             warnings.append("low_confidence_scan_cells")
     return scan_grid.reading(words), source, parts, warnings
@@ -134,7 +173,8 @@ def _has_raster(page) -> bool:
     return any(item.get_object().get("/Subtype") == "/Image" for item in xobjects.get_object().values())
 
 
-def extract(raw: bytes, languages: list[str], tables: bool, scan_tables: bool = False) -> dict:
+def extract(raw: bytes, languages: list[str], tables: bool, scan_tables: bool = False,
+            advanced_tables: bool = False) -> dict:
     from pypdf import PdfReader
 
     reader = PdfReader(BytesIO(raw))
@@ -157,7 +197,8 @@ def extract(raw: bytes, languages: list[str], tables: bool, scan_tables: bool = 
             status = {"page": number, "warnings": []}
             found = []
             if not content.strip() and languages:
-                content, source, found, warnings = _scanned(raw, number, languages, scan_tables, 32 - total_tables)
+                content, source, found, warnings = _scanned(
+                    raw, number, languages, scan_tables, 32 - total_tables, advanced_tables=advanced_tables)
                 status["warnings"].extend(warnings)
             else:
                 if layout is not None:
@@ -165,7 +206,8 @@ def extract(raw: bytes, languages: list[str], tables: bool, scan_tables: bool = 
                     if warning:
                         status["warnings"].append(warning)
                 if not found and scan_tables and _has_raster(page):
-                    _, _, found, warnings = _scanned(raw, number, languages, True, 32 - total_tables, table_only=True)
+                    _, _, found, warnings = _scanned(
+                        raw, number, languages, True, 32 - total_tables, table_only=True, advanced_tables=advanced_tables)
                     status["warnings"].extend(warnings)
             if content.strip():
                 parts.append({"text": content, "source": source})
@@ -192,7 +234,8 @@ def main() -> None:
     options = json.loads(sys.argv[1])
     raw = sys.stdin.buffer.read(524289)
     try:
-        payload = extract(raw, options["ocr_languages"], options["tables"], options.get("scan_tables", False))
+        payload = extract(raw, options["ocr_languages"], options["tables"], options.get("scan_tables", False),
+                          options.get("advanced_tables", False))
     except (OSError, subprocess.SubprocessError):
         payload = {"error": "OCR renderer or recognizer failed; check installed languages or use a smaller batch"}
     except ValueError as error:

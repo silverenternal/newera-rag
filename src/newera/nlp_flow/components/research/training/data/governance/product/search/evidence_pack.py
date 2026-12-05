@@ -76,12 +76,10 @@ def verify(root, database, body: dict[str, Any]) -> dict:
     dataset, pack = body["dataset_id"], body["pack"]
     records = validate_included_record_ids(body["record_ids"])
     if isinstance(pack, dict):
-        from .table_evidence import CELL_PACK_SCHEMA, verify_cells
+        from .table_evidence import CELL_PACK_SCHEMA, MULTI_CELL_PACK_SCHEMA, verify_cells
 
-        if pack.get("schema") == CELL_PACK_SCHEMA:
-            if pack.get("dataset_id") != dataset or pack.get("record_stable_id") not in records:
-                raise PermissionError("cell evidence is outside the submitted selection")
-            return verify_cells(root, database, pack)
+        if pack.get("schema") in (CELL_PACK_SCHEMA, MULTI_CELL_PACK_SCHEMA):
+            return verify_cells(root, database, pack, dataset, records)
     if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256 or not isinstance(pack, dict)
             or pack.get("schema") not in (_SCHEMA, _PORTABLE_SCHEMA) or not isinstance(pack.get("spans"), list)
             or not 1 <= len(pack["spans"]) <= 25 or not isinstance(pack.get("query_sha256"), str)

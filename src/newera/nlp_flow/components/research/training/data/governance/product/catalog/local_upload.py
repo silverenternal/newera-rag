@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import binascii
 from contextlib import nullcontext
+import csv
+from io import StringIO
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import fcntl
@@ -28,6 +30,7 @@ from ...provenance.records import chunk_record
 from ...runtime.context import current_runtime_context
 from ...runtime.store import GovernanceStore
 from .scoped_snapshot import scoped_catalog
+from .table_layout import adjacent_sections
 
 _TEXT = {".md": "document", ".txt": "document", ".rst": "document",
          ".py": "python", ".rs": "code", ".cpp": "code", ".js": "code", ".ts": "code"}
@@ -178,17 +181,25 @@ def capabilities() -> dict:
 
 
 def _pdf_options(value: object) -> dict:
-    if not isinstance(value, dict) or set(value) - {"tables", "ocr_languages", "scan_tables"}:
+    if not isinstance(value, dict) or set(value) - {"tables", "ocr_languages", "scan_tables", "advanced_tables"}:
         raise ValueError("invalid PDF extraction options")
     tables, languages = value.get("tables", False), value.get("ocr_languages", [])
     scan_tables = value.get("scan_tables", False)
+    advanced_tables = value.get("advanced_tables", False)
+    if type(advanced_tables) is not bool or (advanced_tables and scan_tables is not True):
+        raise ValueError("advanced layouts require scanned table extraction")
     if type(scan_tables) is not bool or (scan_tables and not languages):
         raise ValueError("scanned table extraction requires at least one OCR language")
     if (type(tables) is not bool or not isinstance(languages, list) or len(languages) > 3
             or any(not isinstance(lang, str) or not _LANGUAGE.fullmatch(lang) for lang in languages)
             or len(set(languages)) != len(languages)):
         raise ValueError("choose up to three distinct installed OCR languages")
-    return {"tables": tables, "ocr_languages": languages, **({"scan_tables": True} if scan_tables else {})}
+    options = {"tables": tables, "ocr_languages": languages}
+    if scan_tables:
+        options["scan_tables"] = True
+    if advanced_tables:
+        options["advanced_tables"] = True
+    return options
 
 
 def _extract_pdf(raw: bytes, deadline: float, options: dict) -> dict:
@@ -245,9 +256,31 @@ def _extract(name: str, raw: bytes, deadline: float, options: dict) -> tuple[dic
         preview = {"ref": ref, "source": source, "sample": item["text"][:240]}
         if "preview_rows" in item:
             preview["preview_rows"] = [[cell[:96] for cell in row] for row in item["preview_rows"]]
+            if source.get("layout") == "merged" and locations:
+                preview["preview_spans"] = [
+                    [{key: cell[key] for key in ("covered_by", "row_span", "column_span") if key in cell}
+                     for cell in row[:8]] for row in locations[:4]
+                ]
         previews.append(preview)
-    return parts, {"pages": extracted["page_count"], "kind": "document", "pdf_options": options,
-                   "page_report": extracted["report"], "extractions": previews}
+    meta = {"pages": extracted["page_count"], "kind": "document", "pdf_options": options,
+            "page_report": extracted["report"], "extractions": previews}
+    if options.get("advanced_tables"):
+        scans = {ref: part for ref, part in parts.items() if part.source.get("method") == "scan_grid"}
+        by_page = {}
+        for ref, part in scans.items():
+            header = next(csv.reader(StringIO(part.text, newline="")))
+            by_page.setdefault(part.source["page"], []).append((ref, part, header))
+        links = []
+        for page, candidates in sorted(by_page.items()):
+            following = by_page.get(page + 1, [])
+            matches = [(left, right) for left, part, header in candidates for right, neighbor, next_header in following
+                       if adjacent_sections(part.source, header, part.locations,
+                                            neighbor.source, next_header, neighbor.locations)]
+            links.extend({"previous": left, "following": right} for left, right in matches
+                         if sum(old == left for old, _ in matches) == 1 and sum(new == right for _, new in matches) == 1)
+        if links:
+            meta["continuation_candidates"] = links
+    return parts, meta
 
 
 def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict[str, DocumentPart]]], str]:
@@ -350,6 +383,10 @@ def _plan(store, dataset, prepared, registry_revision, payload):
                 raise ValueError("enable table extraction when replacing a PDF with existing tables")
             if not options.get("scan_tables") and any(source.get("method") == "scan_grid" for source in sources.values()):
                 raise ValueError("enable scanned table extraction when replacing a PDF with existing scanned tables")
+            if not options.get("advanced_tables") and any(
+                    source.get("layout") or source.get("deskew_degrees")
+                    for source in sources.values() if source.get("method") == "scan_grid"):
+                raise ValueError("enable advanced layouts when replacing a PDF with advanced scanned tables")
             if not options["ocr_languages"] and any(source.get("method") == "tesseract" and ref not in parts
                                                      for ref, source in sources.items()):
                 raise ValueError("select an OCR language when replacing a PDF with existing scanned pages")
