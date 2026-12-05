@@ -47,6 +47,16 @@ Open **召回与去重选项** under CPU evidence preview. You can index source 
 
 The optional API fields are `contextual_index`, `query_aliases`, `max_per_record`, and `suppress_overlap`. The retrieval receipt shows the scoped corpus fingerprint, query fingerprint, per-branch candidate counts, suppression counts and compute time.
 
+### Three-engine CPU lab and evidence packages
+
+Install `python -m pip install '.[governance-web,tantivy,bm25s]'` and restart NewEra to enable the two optional sparse adapters. In **CPU 证据速查**, opt into BM25S to add its candidates to NewEra's fusion. It uses local Unicode normalization and Han bigrams, sharing one in-memory index across a primary query and its aliases.
+
+Open **CPU 引擎对照** with the records selected. Enter up to eight questions, one per line, or a JSON array such as `[{"query":"梯度裁剪","grades":{"<selected record ID>":2}}]`. Choose engines and run the experiment. The comparison keeps one authorized corpus, reports per-engine cost and record-level rank, and computes metrics for questions with explicit grades. **导出引擎对照 JSON** includes the scope fingerprint and per-question ranks. API clients can use `POST /v1/query/cpu-lab` with `dataset_id`, `record_ids`, `cases`, `engines`, and `cutoff`.
+
+Set **可选证据包字节预算** between 256 and 8192 for a portable evidence bundle. NewEra selects exact source excerpts, distributes space across records, and binds offsets, source metadata, and content hashes. Download JSON for later verification or Markdown for reading. **核验证据包** accepts the exported JSON and performs a fresh authorization and content check. The API endpoints are `POST /v1/query/preview` with `evidence_budget` and `POST /v1/query/verify-evidence-pack` with the downloaded descriptor.
+
+See [the research and test notes](docs/sparse-engines-and-evidence.md) for scope and limitations.
+
 ### Find a file or symbol
 
 Select **文件名或路径** or **代码符号** in CPU evidence preview. Path lookup accepts a basename, filename, or trailing path and returns an excerpt anchored to the first available chunk in the record. Symbol lookup ranks parser-confirmed definitions ahead of textual mentions. NewEra checks Python, Rust or C++ definitions when the source and excerpt are suitable for the parser. A mention can still be useful when a chunk contains a call or an incomplete definition.

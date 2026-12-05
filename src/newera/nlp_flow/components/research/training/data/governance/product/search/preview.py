@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections import defaultdict
+from contextlib import contextmanager
 from time import monotonic
 from pathlib import Path
 from typing import Any
@@ -18,36 +19,9 @@ _MAX_CHUNKS = 2048
 _MAX_BYTES = 8 * 1024 * 1024
 
 
-def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
-    start = monotonic()
-    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context",
-                       "contextual_index", "query_aliases", "max_per_record", "suppress_overlap"}:
-        raise ValueError("unknown CPU preview field")
-    dataset = request.get("dataset_id")
-    query, limit = request.get("query"), request.get("limit", 10)
-    use_tantivy = request.get("tantivy_recall", False)
-    mode, fuzzy = request.get("lookup_mode", "text"), request.get("fuzzy_lookup", False)
-    include_context = request.get("include_context", False)
-    contextual = request.get("contextual_index", False)
-    aliases = request.get("query_aliases", [])
-    per_record = request.get("max_per_record")
-    suppress_overlap = request.get("suppress_overlap", False)
-    if (type(contextual) is not bool or type(suppress_overlap) is not bool
-            or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
-            or not isinstance(aliases, list) or len(aliases) > 3
-            or any(not isinstance(alias, str) or not alias.strip() or len(alias) > 128 for alias in aliases)):
-        raise ValueError("invalid preview ranking options")
-    record_ids = validate_included_record_ids(request.get("record_ids"))
-    if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
-            or not isinstance(query, str) or not query.strip() or len(query) > 512
-            or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool
-            or not isinstance(mode, str) or mode not in {"text", "path", "symbol"} or type(fuzzy) is not bool
-            or type(include_context) is not bool or (mode == "text" and fuzzy) or (mode != "text" and (use_tantivy or contextual or aliases))):
-        raise ValueError("invalid CPU preview scope, query or result limit")
-
-    queries = list(dict.fromkeys(text.strip() for text in [query, *aliases]))
-    depth = min(len(record_ids) * 25, 100) if per_record is not None or suppress_overlap else limit
-    depth = max(depth, limit)
+@contextmanager
+def authorized_chunks(root: Path, database: Path, dataset: str, record_ids: list[str]):
+    """Expose the live audit scope and check it again after all retrieval work."""
     inventory, _ = scoped_catalog(root, [dataset])
     catalog = inventory["datasets"][0]
     purpose = Purpose.AUDIT_CONTENT_REVIEW
@@ -81,6 +55,52 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                   if refs else [])
         if any(hashlib.sha256(row["content"].encode()).hexdigest() != row["content_sha256"] for row in chunks):
             raise PermissionError("a stored excerpt failed its content digest check")
+        scope = preview_ranking.digest([inventory["registry_scope_sha256"], generation,
+                                        sorted((row["id"], row["content_sha256"]) for row in chunks),
+                                        sorted(record_ids)])
+        yield store, generation, chunks, scope
+        current_inventory, _ = scoped_catalog(root, [dataset])
+        if (current_inventory != inventory or store.generation() != generation
+                or store.connection.execute("PRAGMA data_version").fetchone()[0] != version
+                or store._authorized_record_ids(decisions, purpose.value) != allowed):
+            raise PermissionError("audit scope changed during CPU preview")
+
+
+def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
+    start = monotonic()
+    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context",
+                       "contextual_index", "query_aliases", "max_per_record", "suppress_overlap", "bm25s_recall", "evidence_budget"}:
+        raise ValueError("unknown CPU preview field")
+    dataset = request.get("dataset_id")
+    query, limit = request.get("query"), request.get("limit", 10)
+    use_tantivy = request.get("tantivy_recall", False)
+    bm25s_recall = request.get("bm25s_recall", False)
+    evidence_budget = request.get("evidence_budget")
+    mode, fuzzy = request.get("lookup_mode", "text"), request.get("fuzzy_lookup", False)
+    include_context = request.get("include_context", False)
+    contextual = request.get("contextual_index", False)
+    aliases = request.get("query_aliases", [])
+    per_record = request.get("max_per_record")
+    suppress_overlap = request.get("suppress_overlap", False)
+    if (type(contextual) is not bool or type(suppress_overlap) is not bool
+            or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
+            or not isinstance(aliases, list) or len(aliases) > 3
+            or any(not isinstance(alias, str) or not alias.strip() or len(alias) > 128 for alias in aliases)):
+        raise ValueError("invalid preview ranking options")
+    record_ids = validate_included_record_ids(request.get("record_ids"))
+    if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
+            or not isinstance(query, str) or not query.strip() or len(query) > 512
+            or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool
+            or not isinstance(mode, str) or mode not in {"text", "path", "symbol"} or type(fuzzy) is not bool
+            or type(include_context) is not bool or type(bm25s_recall) is not bool
+            or (evidence_budget is not None and (type(evidence_budget) is not int or not 256 <= evidence_budget <= 8192))
+            or (mode == "text" and fuzzy) or (mode != "text" and (use_tantivy or bm25s_recall or contextual or aliases))):
+        raise ValueError("invalid CPU preview scope, query or result limit")
+
+    queries = list(dict.fromkeys(text.strip() for text in [query, *aliases]))
+    depth = min(len(record_ids) * 25, 100) if per_record is not None or suppress_overlap else limit
+    depth = max(depth, limit)
+    with authorized_chunks(root, database, dataset, record_ids) as (store, generation, chunks, scope):
         supplemental = None
         matches: dict[str, dict] = {}
         if mode == "text":
@@ -97,6 +117,14 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
             ranks["tantivy_sparse"], supplemental = sparse_search(
                 query, [(row["id"], row["content"]) for row in chunks], limit=depth,
             )
+        engine_receipts = []
+        if bm25s_recall:
+            from ..index.bm25s_recall import search_batch
+
+            sparse_ranks, receipt = search_batch(queries, chunks, depth)
+            engine_receipts.append(receipt)
+            for index, rank in enumerate(sparse_ranks):
+                ranks["bm25s" if index == 0 else f"bm25s_alias_{index}"] = rank
         by_id = {row["id"]: row for row in chunks}
         branch_ranks: dict[str, dict[str, int]] = {}
         for branch, ids in ranks.items():
@@ -104,16 +132,11 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                 raise PermissionError("preview engine returned invalid chunk identities")
             for rank, key in enumerate(ids, 1):
                 branch_ranks.setdefault(key, {})[branch] = rank
-        scores = {key: sum((0.5 if branch.startswith("sqlite_alias_") else 1.0) / (60 + rank)
+        scores = {key: sum((0.5 if "_alias_" in branch else 1.0) / (60 + rank)
                            for branch, rank in terms.items()) for key, terms in branch_ranks.items()}
         ordered = sorted(scores, key=lambda key: (-scores[key], key))
         keys, suppressed = preview_ranking.select(ordered, by_id, limit, per_record=per_record,
                                                    suppress_overlap=suppress_overlap)
-        current_inventory, _ = scoped_catalog(root, [dataset])
-        if (current_inventory != inventory or store.generation() != generation
-                or store.connection.execute("PRAGMA data_version").fetchone()[0] != version
-                or store._authorized_record_ids(decisions, purpose.value) != allowed):
-            raise PermissionError("audit scope changed during CPU preview")
         contexts: dict[str, list[dict]] = {}
         if include_context:
             by_record = defaultdict(list)
@@ -124,12 +147,16 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                 offset = next(index for index, part in enumerate(record) if part["id"] == key)
                 context = [part for part in record[max(0, offset - 1):offset + 2] if part["id"] != key]
                 contexts[key] = [part for part in context if len(part["content"].encode()) <= 48 * 1024]
+        pack = None
+        if evidence_budget is not None:
+            from .evidence_pack import build
+
+            pack = build([by_id[key] for key in keys], queries, scope, evidence_budget)
         return {"schema": "newera-cpu-evidence-preview-v1", "catalog_generation": generation,
                 "dataset_id": dataset, "selected_records": len(record_ids), "searched_chunks": len(chunks),
-                "supplemental_retrieval": supplemental, "lookup_mode": mode,
-                "retrieval_receipt": {"scope_sha256": preview_ranking.digest(
-                    [inventory["registry_scope_sha256"], generation,
-                     sorted((row["id"], row["content_sha256"]) for row in chunks), sorted(record_ids)]),
+                "supplemental_retrieval": supplemental, "engine_receipts": engine_receipts,
+                "evidence_pack": pack, "lookup_mode": mode,
+                "retrieval_receipt": {"scope_sha256": scope,
                     "query_sha256": preview_ranking.digest(queries), "contextual_index": contextual,
                     "query_count": len(queries), "candidate_depth": depth,
                     "branch_counts": {branch: len(ids) for branch, ids in ranks.items()},

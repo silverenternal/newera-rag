@@ -846,6 +846,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         body = await _body(request)
         if body.get("tantivy_recall") is True and find_spec("tantivy") is None:
             return JSONResponse({"error": "tantivy_not_installed"}, status_code=422)
+        if body.get("bm25s_recall") is True and find_spec("bm25s") is None:
+            return JSONResponse({"error": "bm25s_not_installed"}, status_code=422)
         if body.get("fuzzy_lookup") is True and find_spec("rapidfuzz") is None:
             return JSONResponse({"error": "rapidfuzz_not_installed"}, status_code=422)
         if not cpu_preview_lock.acquire(blocking=False):
@@ -853,6 +855,35 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         try:
             workspace = current_runtime_context().require_project_root()
             return JSONResponse(await run_in_threadpool(search, workspace, catalog, body))
+        finally:
+            cpu_preview_lock.release()
+
+    async def cpu_lab(request: Request) -> Response:
+        from ...runtime.context import current_runtime_context
+        from ..search.cpu_lab import assess, engine_names
+
+        body = await _body(request, max_bytes=128 * 1024)
+        for engine in engine_names(body):
+            if engine != "sqlite" and find_spec(engine) is None:
+                return JSONResponse({"error": f"{engine}_not_installed"}, status_code=422)
+        if not cpu_preview_lock.acquire(blocking=False):
+            return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
+        try:
+            workspace = current_runtime_context().require_project_root()
+            return JSONResponse(await run_in_threadpool(assess, workspace, catalog, body))
+        finally:
+            cpu_preview_lock.release()
+
+    async def verify_evidence_pack(request: Request) -> Response:
+        from ...runtime.context import current_runtime_context
+        from ..search.evidence_pack import verify
+
+        body = await _body(request, max_bytes=128 * 1024)
+        if not cpu_preview_lock.acquire(blocking=False):
+            return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
+        try:
+            workspace = current_runtime_context().require_project_root()
+            return JSONResponse(await run_in_threadpool(verify, workspace, catalog, body))
         finally:
             cpu_preview_lock.release()
 
@@ -1188,6 +1219,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/index/publication/{run_id}/scope", index_publication_scope, methods=["GET"]),
         Route("/v1/index/publication/{run_id}", index_publication_status, methods=["GET"]),
         Route("/v1/query/preview", preview_evidence, methods=["POST"]),
+        Route("/v1/query/cpu-lab", cpu_lab, methods=["POST"]),
+        Route("/v1/query/verify-evidence-pack", verify_evidence_pack, methods=["POST"]),
         Route("/v1/query", submit, methods=["POST"]), Route("/v1/query/resume", resume_query, methods=["POST"]),
         Route("/v1/query/jobs", query_jobs, methods=["POST"]),
         Route("/v1/query/status/{request_id}", status, methods=["GET"]),
