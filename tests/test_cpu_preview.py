@@ -16,7 +16,7 @@ from newera.nlp_flow.components.research.training.data.governance.provenance.rec
 from newera.nlp_flow.components.research.training.data.governance.runtime.store import GovernanceStore
 
 
-def populate(root, monkeypatch, *, code=False):
+def populate(root, monkeypatch, *, code=False, samples=None):
     config = root / "project/configs/data"
     config.mkdir(parents=True)
     shutil.copyfile(Path(__file__).resolve().parents[1] / "project/configs/data/governance_access_policy.json",
@@ -33,7 +33,8 @@ def populate(root, monkeypatch, *, code=False):
     (config / "training_data_registry.json").write_text(json.dumps({"datasets": datasets, "routes": {}}))
     with GovernanceStore(database) as store:
         records = []
-        samples = (("selected.py", "normalization 梯度裁剪用于稳定训练"), ("outside.py", "outside secret"))
+        if samples is None:
+            samples = (("selected.py", "normalization 梯度裁剪用于稳定训练"), ("outside.py", "outside secret"))
         if code:
             samples = (("src/normalization.py", "def normalize_batch(values):\n    return values\n\n"
                        "# " + "implementation " * 14 + "\n"),

@@ -887,6 +887,27 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         finally:
             cpu_preview_lock.release()
 
+    async def research_query(request: Request) -> Response:
+        from ...runtime.context import current_runtime_context
+        from ..search.research import replay, run
+
+        body = await _body(request, max_bytes=384 * 1024)
+        is_replay = request.url.path.endswith("/replay")
+        options = body.get("plan", {}) if is_replay else body
+        if not isinstance(options, dict):
+            raise ValueError("invalid research plan")
+        if options.get("engine") in ("bm25s", "hybrid") and find_spec("bm25s") is None:
+            return JSONResponse({"error": "bm25s_not_installed"}, status_code=422)
+        if options.get("diversity", 0) and find_spec("pyversity") is None:
+            return JSONResponse({"error": "pyversity_not_installed"}, status_code=422)
+        if not cpu_preview_lock.acquire(blocking=False):
+            return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
+        try:
+            workspace = current_runtime_context().require_project_root()
+            return JSONResponse(await run_in_threadpool(replay if is_replay else run, workspace, catalog, body))
+        finally:
+            cpu_preview_lock.release()
+
     async def read(request: Request) -> Response:
         body = await _body(request)
         _, publication_id, _output = _publication_reference(root, body, extra=set())
@@ -1220,6 +1241,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/index/publication/{run_id}", index_publication_status, methods=["GET"]),
         Route("/v1/query/preview", preview_evidence, methods=["POST"]),
         Route("/v1/query/cpu-lab", cpu_lab, methods=["POST"]),
+        Route("/v1/query/research", research_query, methods=["POST"]),
+        Route("/v1/query/research/replay", research_query, methods=["POST"]),
         Route("/v1/query/verify-evidence-pack", verify_evidence_pack, methods=["POST"]),
         Route("/v1/query", submit, methods=["POST"]), Route("/v1/query/resume", resume_query, methods=["POST"]),
         Route("/v1/query/jobs", query_jobs, methods=["POST"]),

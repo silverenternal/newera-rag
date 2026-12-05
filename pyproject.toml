@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.26", "torch>=2.2", "tree-sitter==0.26.0", "tree-sitter
 [project.optional-dependencies]
 tantivy = ["tantivy>=0.27,<0.28"]
 bm25s = ["bm25s>=0.2,<0.4", "scipy>=1.10"]
+diversity = ["pyversity>=0.1,<0.3"]
 fuzzy = ["rapidfuzz>=3.14,<4"]
 evaluation = ["ir-measures>=0.4,<0.5"]
 governance-rag = ["transformers>=4.57", "safetensors>=0.5", "cryptography>=41"]

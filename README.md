@@ -63,6 +63,26 @@ Select **文件名或路径** or **代码符号** in CPU evidence preview. Path 
 
 Install `python -m pip install '.[governance-web,tantivy,fuzzy]'` and restart the server to enable optional **RapidFuzz** name matching. This matches candidate names from the selected, authorized records. The displayed percentage measures string similarity. Select **附上同一记录的相邻片段** for one neighboring chunk on either side when available, with each excerpt's original offsets.
 
+## Multi-step evidence research
+
+Open **多步证据研究** after selecting authorized records. Enter one subquestion per line for independent searches. For dependencies, paste a JSON array such as:
+
+```json
+[
+  {"id": "root", "query": "normalization"},
+  {"id": "recovery", "query": "checkpoint", "depends_on": ["root"], "bridge_term": "optimizer"},
+  {"id": "check", "query": "training", "depends_on": ["recovery"], "min_sources": 2}
+]
+```
+
+Each step can narrow `record_ids` to a subset of the current selection. The whole plan allows up to eight steps. Cycles and unknown step references are rejected. A step can require several distinct sources, and later steps wait until every prerequisite meets its source requirement. An optional bridge term must match literal text in preceding evidence and in the follow-up's candidates, ignoring letter case. The report shows the exact preceding quote and differentiates missing bridges, empty retrieval, and insufficient source count.
+
+SQLite runs by default. The `bm25s` extra enables local BM25S and rank fusion with SQLite. The `diversity` extra enables Pyversity MMR over local token fingerprints, using NewEra's candidate ordering and a user-selected strength. The result reports the original and final candidate IDs. No external API receives the questions or evidence.
+
+Export JSON or Markdown from the research results. Upload the JSON to replay the original plan under current authorization. NewEra reports whether the receipt matches, the authorized scope changed, or results changed. A denied source or altered saved receipt fails verification. The API accepts the plan at `POST /v1/query/research` and the saved envelope at `POST /v1/query/research/replay`.
+
+See [research comparisons and verification](docs/multi-step-research.md).
+
 ## Batch searches and ranking comparison
 
 - **批量检索** runs up to six distinct questions, one per line, using the current source filters and retrieval options. Each successful query produces a separate publication that you can open and inspect. If a query fails, the remaining rows stay visible as unsubmitted and the failed request ID is shown when available.
