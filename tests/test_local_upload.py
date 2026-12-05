@@ -234,7 +234,7 @@ def test_ocr_page_evidence_survives_unrelated_import_and_fails_after_withdrawal(
     checked(client.post(verify, json=descriptor), 403)
 
 
-def table_pdf():
+def table_pdf(value=b"94 percent"):
     from pypdf import PdfReader, PdfWriter
     from pypdf.generic import DecodedStreamObject, NameObject
 
@@ -248,7 +248,7 @@ BT /F1 10 Tf 15 54 Td (Material) Tj ET
 BT /F1 10 Tf 109 54 Td (Yield) Tj ET
 BT /F1 10 Tf 15 29 Td (Indigo) Tj ET
 BT /F1 10 Tf 109 29 Td (94 percent) Tj ET
-""")
+""".replace(b"(94 percent)", b"("+value+b")"))
     page.replace_contents(stream)
     buffer = BytesIO()
     writer.write(buffer)
@@ -511,3 +511,24 @@ def test_document_rows_match_terms_within_one_authorized_row(workspace):
     _, withdraw = stage(client, withdraw=["design.pdf"])
     checked(post(client, "apply", **withdraw))
     checked(client.post(path, json={**scope, "query": "Indigo"}), 403)
+
+def test_parameter_options_respect_exact_labels_types_and_scope(workspace):
+    pytest.importorskip("pypdf")
+    pytest.importorskip("pdfplumber")
+    client, _ = workspace
+    _, draft = stage(client, files=[file("numbers.pdf", table_pdf(b"94")),
+                                   file("switches.pdf", table_pdf(b"TRUE")),
+                                   file("units.pdf", table_pdf())], pdf_options={"tables": True})
+    receipt = checked(post(client, "apply", **draft))
+    ids = [entry["record_id"] for entry in receipt["records"]]
+    scope = {"dataset_id": "lab", "record_ids": ids}
+    path = "/v1/query/table/rows"
+    numeric = checked(client.post(path, json={**scope, "parameter": "Indigo"}))
+    choice, = numeric["options"]
+    assert numeric["schema"] == "newera-table-parameter-options-v1"
+    assert choice["label"] == "numbers.pdf#page=1&table=1"
+    assert choice["value"] == "94" and choice["coordinates"] == [[2, 1], [2, 2]]
+    boolean = checked(client.post(path, json={**scope, "parameter": "Indigo", "value_kind": "boolean"}))
+    assert [entry["value"] for entry in boolean["options"]] == ["true"]
+    assert checked(client.post(path, json={**scope, "parameter": "indigo"}))["options"] == []
+    checked(client.post(path, json={**scope, "query": "Indigo", "parameter": "Indigo"}), 400)

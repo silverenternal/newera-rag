@@ -267,38 +267,68 @@ def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
 
 
 def search_table_rows(root: Path, database: Path, body: dict[str, Any]) -> dict:
-    """Match the whole query within one authorized row, returning source coordinates."""
+    """Match literal terms or find exact named numeric alternatives within authorized rows."""
     import re
 
-    if set(body) - {"dataset_id", "record_ids", "query", "limit"}:
+    if set(body) - {"dataset_id", "record_ids", "query", "parameter", "value_kind", "limit"}:
         raise ValueError("unknown table row lookup field")
-    dataset, query = body.get("dataset_id"), body.get("query")
+    dataset, query, parameter = body.get("dataset_id"), body.get("query"), body.get("parameter")
     record_ids = validate_included_record_ids(body.get("record_ids"))
     limit = body.get("limit", 12)
-    if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
-            or not isinstance(query, str) or not 1 <= len(query.strip()) <= 256
-            or type(limit) is not int or not 1 <= limit <= 25):
-        raise ValueError("invalid table row lookup")
-    tokenize = lambda text: set(re.findall(r"[^\W_]+", text.casefold()))
-    terms = tokenize(query)
-    if not terms or len(terms) > 24:
+    value_kind = body.get("value_kind", "number")
+    if (value_kind not in ("number", "boolean") or ("value_kind" in body and parameter is None)
+            or not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
+            or type(limit) is not int or not 1 <= limit <= 25
+            or (parameter is not None and (query is not None or not isinstance(parameter, str)
+                                          or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,95}", parameter)))
+            or (parameter is None and (not isinstance(query, str) or not 1 <= len(query.strip()) <= 256))):
+        raise ValueError("provide a table query or an exact parameter name")
+    def tokenize(text):
+        return set(re.findall(r"[^\W_]+", text.casefold()))
+
+    terms = tokenize(query) if parameter is None else set()
+    if parameter is None and not 1 <= len(terms) <= 24:
         raise ValueError("provide up to 24 search terms")
+    literal = re.compile(r"[+\-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+\-]?[0-9]+)?")
     with authorized_chunks(root, database, dataset, record_ids) as (store, _, chunks, scope):
         grouped = defaultdict(list)
         for chunk in chunks:
             if "table" in chunk["citation"].get("document_source", {}):
                 grouped[chunk["record_stable_id"]].append(chunk)
-        results = []
-        for key, group in grouped.items():
+        results, total = [], 0
+        for key, group in sorted(grouped.items(), key=lambda entry: (entry[1][0]["citation"]["record_id"], entry[0])):
             table = reconstruct_table(store, dataset, key, group)
             for number, row in enumerate(table["rows"], 1):
-                if not terms.issubset(tokenize(" ".join(row))):
-                    continue
-                cells = [{"row": number, "column": index, "text": value[:512], "truncated": len(value) > 512}
-                         for index, value in enumerate(row, 1) if value.strip()]
-                results.append({"record_id": key, "source": table["source"],
-                                "label": table["citation"]["record_id"], "row": number, "cells": cells})
-        results.sort(key=lambda row: (row["label"], row["row"], row["record_id"]))
-        return {"schema": "newera-table-row-results-v1", "dataset_id": dataset,
-                "scope_sha256": scope, "searched_tables": len(grouped),
-                "total_matches": len(results), "rows": results[:limit]}
+                row_ref = {"record_id": key, "source": table["source"],
+                           "label": table["citation"]["record_id"], "row": number}
+                if parameter is not None:
+                    keys = [column for column, value in enumerate(row, 1) if value.strip() == parameter]
+                    if len(keys) != 1:
+                        continue
+                    for column, value in enumerate(row, 1):
+                        value = value.strip()
+                        if value_kind == "number":
+                            if len(value) > 40 or not literal.fullmatch(value):
+                                continue
+                        elif value.casefold() in {"true", "false"}:
+                            value = value.casefold()
+                        else:
+                            continue
+                        total += 1
+                        if len(results) < limit:
+                            results.append({**row_ref, "value": value,
+                                            "coordinates": [[number, keys[0]], [number, column]],
+                                            "column_label": table["rows"][0][column - 1][:128]
+                                            if number != 1 and column <= len(table["rows"][0]) else None})
+                elif terms.issubset(tokenize(" ".join(row))):
+                    total += 1
+                    if len(results) < limit:
+                        cells = [{"row": number, "column": index, "text": value[:512], "truncated": len(value) > 512}
+                                 for index, value in enumerate(row, 1) if value.strip()]
+                        results.append({**row_ref, "cells": cells})
+        metadata = {"dataset_id": dataset, "scope_sha256": scope,
+                    "searched_tables": len(grouped), "total_matches": total}
+        if parameter is not None:
+            return {"schema": "newera-table-parameter-options-v1", **metadata,
+                    "parameter": parameter, "value_kind": value_kind, "options": results}
+        return {"schema": "newera-table-row-results-v1", **metadata, "rows": results}
