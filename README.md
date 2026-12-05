@@ -33,6 +33,13 @@ newera-governance-http --workspace "$PWD" \
 
 In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON file containing `endpoint` (for example `http://127.0.0.1:8765`), `token_file`, and `expected_snapshot_id`. **Test NewEra connection** checks the same authorized query and publication-read path used for repairs.
 
+## Batch searches and ranking comparison
+
+- **批量检索** runs up to six distinct questions, one per line, using the current source filters and retrieval options. Each successful query produces a separate publication that you can open and inspect. If a query fails, the remaining rows stay visible as unsubmitted and the failed request ID is shown when available.
+- **对照两次检索** pins one publication as the baseline. Run another search or restore a result from history, then select **与当前结果对比**. The comparison shows shared, added and removed chunks, rank changes, and retrieval branch labels. The JSON export also contains record overlap, Jaccard overlap and changed effective settings. It contains source identifiers and ranks, with excerpts available only through the regular evidence view.
+- **对照原生与 Tantivy** runs the current question twice under the same snapshot and filters, once with native retrieval and once with Tantivy enabled. It opens the comparison automatically so you can see which citations moved or appeared.
+- API clients can send `{"baseline":{"request_id":"…","publication_id":"…"},"candidate":{"request_id":"…","publication_id":"…"}}` to `POST /v1/query/compare`. Both publications must pass current authorization and refer to the same snapshot. Ranking overlap describes how the result lists differ. Use relevance judgments to compare retrieval quality.
+
 ## Optional Tantivy keyword recall
 
 Install with `python -m pip install '.[governance-rag,governance-web,tantivy]'` and restart the service. Select **加强关键词召回（Tantivy）** on the query page, or include `"tantivy_recall": true` inside the `request` object sent to `POST /v1/query`.

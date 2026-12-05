@@ -839,6 +839,25 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
                                        publication_id, artifact_root=root)
         return Response(data, media_type="application/json")
 
+    async def compare_queries(request: Request) -> Response:
+        from ..search.comparison import compare
+
+        body = await _body(request)
+        if set(body) != {"baseline", "candidate"} or any(not isinstance(ref, dict) for ref in body.values()):
+            raise ValueError("comparison requires two publication references")
+        baseline = _publication_reference(root, body["baseline"], extra=set())[1]
+        candidate = _publication_reference(root, body["candidate"], extra=set())[1]
+        if baseline == candidate:
+            raise ValueError("select two distinct publications")
+
+        def compare_authorized() -> dict:
+            left = json.loads(service.read_scoped_query_by_publication(baseline, artifact_root=root))
+            right = json.loads(service.read_scoped_query_by_publication(candidate, artifact_root=root))
+            return {**compare(left, right), "baseline_publication_id": baseline,
+                    "candidate_publication_id": candidate}
+
+        return JSONResponse(await run_in_threadpool(compare_authorized))
+
     async def dossier(request: Request) -> Response:
         body = await _body(request)
         _, publication_id, output = _publication_reference(root, body, extra={"include_history"})
@@ -1109,6 +1128,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
         Route("/v1/query/jobs", query_jobs, methods=["POST"]),
         Route("/v1/query/status/{request_id}", status, methods=["GET"]),
         Route("/v1/query/read", read, methods=["POST"]), Route("/v1/query/dossier", dossier, methods=["POST"]),
+        Route("/v1/query/compare", compare_queries, methods=["POST"]),
         Route("/v1/query/lineage", lineage, methods=["POST"]), Route("/v1/query/evidence", evidence, methods=["POST"]),
         Route("/v1/query/evidence-bundle", evidence_bundle, methods=["POST"]),
         Route("/v1/query/context", context, methods=["POST"]),
