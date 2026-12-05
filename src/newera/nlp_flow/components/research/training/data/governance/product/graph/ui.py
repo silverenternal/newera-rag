@@ -33,6 +33,13 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f4;border-radius
 .history-item{display:grid;gap:5px;border-top:1px solid #dce7e1;padding:9px 0}.history-item span{overflow-wrap:anywhere;font-size:12px}
 .source-table{overflow:auto;max-height:360px;margin-top:8px}
 .source-table td{white-space:pre-wrap;min-width:60px}
+.source-table th{font-size:.78rem;color:#53685c;text-align:center}
+.source-table .cell-choice{display:block;width:100%;padding:4px 6px;text-align:left;color:inherit;background:transparent;border:1px solid transparent;font-weight:500;white-space:pre-wrap}
+.source-table .cell-choice:hover,.source-table .cell-choice:focus-visible,.source-table .cell-choice[aria-pressed="true"]{border-color:#42876b;background:#e4f4eb}
+.source-table .cell-match{background:#fff6d9}
+.scan-page-map{position:relative;width:60px;height:78px;border:1px solid #a9b7b0;background:#fafcfb;margin:8px 0}
+.scan-page-map span{position:absolute;border:1px solid #42876b;background:#d9efe3}
+.scan-page-map span:last-child{border-color:#2e694e;background:#70b795}
 .extraction-checklist{display:grid;gap:4px;padding-left:20px}
 .evidence-step{scroll-margin-top:16px}
 .journey{grid-column:1/-1}.journey-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:14px}
@@ -542,12 +549,14 @@ function drawExtractionCapabilities(capabilities){
   }
   $('upload-tables').checked=Boolean(capabilities.pdf_tables);
   $('upload-tables').disabled=!capabilities.pdf_tables;
+  $('upload-scan-tables').disabled=!capabilities.scan_tables;
+  $('upload-scan-tables').checked=Boolean(capabilities.scan_tables);
   note('upload-extract-state',!capabilities.pdf_text?'可安装 PDF 扩展启用页文本提取。':
     `PDF 文本已启用 · ${capabilities.pdf_tables?'表格已启用':'可安装 pdf-layout 启用表格'} · ${capabilities.ocr_languages?.length?'可选 OCR 语言':'OCR 需要 Poppler、Tesseract 和语言包'}`);
 }
 function sourceLabel(source){
   if(!source)return '';
-  if(source.method==='pdfplumber')return `第 ${source.page} 页 · 表 ${source.table} · ${source.rows} 行 × ${source.columns} 列`;
+  if(source.table)return `第 ${source.page} 页 · ${source.method==='scan_grid'?'扫描表':'数字表'} ${source.table} · ${source.rows} 行 × ${source.columns} 列`;
   if(source.method==='tesseract')return `第 ${source.page} 页 · OCR ${(source.languages||[]).join(' + ')}`+
     (Number.isFinite(source.mean_word_confidence)?` · 平均词置信度 ${source.mean_word_confidence}%`:'');
   return `第 ${source.page} 页 · PDF 文本层`;
@@ -555,14 +564,25 @@ function sourceLabel(source){
 function drawExtractionReview(row,item){
   const details=document.createElement('details'), label=document.createElement('summary'), pages=document.createElement('ul');
   const warnings={table_layout_limit:'表格版面超过限制',some_tables_omitted:'部分表格超出提取限制',
-    no_text_layer:'无文本层，可选择 OCR 语言重审',no_text_after_ocr:'OCR 未识别到文字'};
+    no_text_layer:'无文本层，可选择 OCR 语言重审',no_text_after_ocr:'OCR 未识别到文字',
+    incomplete_scan_grid:'存在未确认的网格，已保留整页 OCR',no_supported_scan_grid:'未确认完整网格',
+    unassigned_scan_words:'部分词跨过格线，未分配到单元格',low_confidence_scan_cells:'有低置信度单元格，请核对原件'};
   label.textContent='检查页与表';
   for(const page of item.page_report){
     const li=document.createElement('li');
     li.textContent=[`第 ${page.page} 页`,...page.warnings.map(code=>warnings[code]||code)].join(' · ');
     for(const part of item.extractions.filter(entry=>entry.source.page===page.page)){
       const snippet=document.createElement('pre'), method=document.createElement('small');
-      method.textContent=sourceLabel(part.source);snippet.textContent=part.sample;li.append(method,snippet);
+      method.textContent=sourceLabel(part.source);li.append(method);
+      if(part.preview_rows){
+        const wrap=document.createElement('div'), table=document.createElement('table'), caption=table.createCaption();
+        wrap.className='source-table';caption.textContent='提取样本（最多四行、八列）';
+        for(const values of part.preview_rows){
+          const tr=table.insertRow();
+          for(const value of values)tr.insertCell().textContent=value;
+        }
+        wrap.append(table);li.append(wrap);
+      }else{snippet.textContent=part.sample;li.append(snippet);}
     }
     pages.append(li);
   }
@@ -588,8 +608,10 @@ async function reviewLocalUpload(){
     throw new Error('每次最多 12 项，每个文件 512 KiB，总计 1 MiB。');
   note('upload-status','正在提取资料并核对现有版本。');
   try{
+    const ocrLanguages=[...$('upload-ocr').querySelectorAll('input:checked')].map(input=>input.value);
     const payload={dataset_id:dataset,files:await Promise.all(files.map(readUploadFile)),withdraw,
-      pdf_options:{tables:$('upload-tables').checked,ocr_languages:[...$('upload-ocr').querySelectorAll('input:checked')].map(input=>input.value)}};
+      pdf_options:{tables:$('upload-tables').checked,ocr_languages:ocrLanguages,
+        scan_tables:Boolean(ocrLanguages.length&&$('upload-scan-tables').checked)}};
     if(version!==localUploadVersion)return;
     const plan=await api('/v1/local-upload/review',payload);
     if(version!==localUploadVersion)return;
@@ -1081,7 +1103,7 @@ $('upload-collections').addEventListener('click',e=>action(e.currentTarget,async
   }
   note('upload-status',data.collections.length?'请选择资料集并添加文件。':'尚无授权资料集。请在本机运行 newera-governance --workspace PATH register-local --dataset MY_DOCS。');
 }));
-for(const id of ['upload-collection','upload-files','upload-withdraw','upload-tables'])$(id).addEventListener('input',clearLocalUpload);
+for(const id of ['upload-collection','upload-files','upload-withdraw','upload-tables','upload-scan-tables'])$(id).addEventListener('input',clearLocalUpload);
 $('upload-review').addEventListener('click',e=>action(e.currentTarget,reviewLocalUpload));
 $('upload-apply').addEventListener('click',e=>action(e.currentTarget,applyLocalUpload));
 $('upload-open').addEventListener('click',e=>action(e.currentTarget,async()=>{
@@ -1137,6 +1159,77 @@ $('import-replay-resume').addEventListener('click',e=>action(e.currentTarget,asy
   if(!/^[0-9a-f]{32}$/.test(previous)||!/^[0-9a-f]{32}$/.test(id))throw new Error('请输入原作业和重放作业 ID。');
   drawImportCommit(await api('/v1/import/replay',{previous_commit_id:previous,commit_id:id}));
 }));
+function verificationMessage(result){
+  return Number.isInteger(result.verified_cells)?`已重新核验 ${result.verified_cells} 个单元格及来源。`:
+    `已重新核验 ${result.verified_spans} 段原文及来源。`;
+}
+function drawCellTable(container, result, reference, query){
+  const table=document.createElement('table'), caption=table.createCaption(), head=table.createTHead().insertRow();
+  const scroller=document.createElement('div'), controls=document.createElement('div');
+  const summary=document.createElement('p'), location=document.createElement('p'), map=document.createElement('div');
+  scroller.className='source-table';controls.className='row';summary.className=location.className='meta';
+  summary.setAttribute('role','status');
+  caption.textContent=sourceLabel(result.source);
+  const corner=document.createElement('th');corner.textContent='行 / 列';head.append(corner);
+  for(let column=1;column<=result.source.columns;column++){
+    const header=document.createElement('th');header.scope='col';header.textContent=String(column);head.append(header);
+  }
+  const picked=new Map(), terms=query.toLowerCase().match(/[\p{L}\p{N}]+/gu)||[];
+  const coords=box=>result.source.bbox_units==='page_fraction'?box.map(value=>(100*value).toFixed(1)+'%').join(' / '):
+    box.join(' / ')+' pt';
+  map.className='scan-page-map';map.setAttribute('aria-hidden','true');map.hidden=true;
+  const mapBox=box=>{
+    const mark=document.createElement('span');
+    mark.style.left=(box[0]*100)+'%';mark.style.top=(box[1]*100)+'%';
+    mark.style.width=((box[2]-box[0])*100)+'%';mark.style.height=((box[3]-box[1])*100)+'%';
+    map.append(mark);
+  };
+  function showPicked(position, row, column){
+    summary.textContent=picked.size?`已选择 ${picked.size} 个单元格，可核验或下载。`:'选择有文字的单元格后可核验或下载（最多 16 个）。';
+    location.textContent=position?.bbox?`第 ${row} 行第 ${column} 列 · 位置（左、上、右、下） ${coords(position.bbox)}`+
+      (Number.isFinite(position.mean_word_confidence)?` · OCR ${position.mean_word_confidence}%`:''):
+      `页内表格区域 ${coords(result.source.bbox)}`;
+    map.replaceChildren();map.hidden=!(position?.bbox&&result.source.bbox_units==='page_fraction');
+    if(!map.hidden){mapBox(result.source.bbox);mapBox(position.bbox);}
+  }
+  showPicked();
+  const body=table.createTBody();
+  result.rows.forEach((values,r)=>{
+    const tr=body.insertRow(), header=document.createElement('th');
+    header.scope='row';header.textContent=String(r+1);tr.append(header);
+    values.forEach((value,c)=>{
+      const td=tr.insertCell();
+      if(!value?.trim())return;
+      const cell=document.createElement('button'), row=r+1,column=c+1,key=`${row}:${column}`;
+      cell.type='button';cell.className='cell-choice';cell.textContent=value;
+      cell.setAttribute('aria-label',`第 ${row} 行第 ${column} 列 ${value}`);cell.setAttribute('aria-pressed','false');
+      td.classList.toggle('cell-match',terms.some(term=>value.toLowerCase().includes(term)));
+      cell.addEventListener('click',()=>{
+        if(!picked.has(key)&&picked.size>=16){summary.textContent='一次最多选择 16 个单元格。';return;}
+        if(picked.has(key))picked.delete(key);else picked.set(key,[row,column]);
+        cell.setAttribute('aria-pressed',String(picked.has(key)));
+        showPicked(result.cell_locations?.[r]?.[c],row,column);
+      });
+      td.append(cell);
+    });
+  });
+  async function cellDescriptor(){
+    if(!picked.size)throw new Error('请先选择有文字的单元格。');
+    const pack=await api('/v1/query/table/evidence',{...reference,cells:[...picked.values()]});
+    return {dataset_id:reference.dataset_id,record_ids:[reference.record_id],pack};
+  }
+  controls.append(button('核验所选单元格',async()=>{
+    const ticket=viewTicket(), descriptor=await cellDescriptor();checkView(ticket);
+    const verified=await api('/v1/query/verify-evidence-pack',descriptor);checkView(ticket);
+    note('pack-verification',verificationMessage(verified));
+    $('evidence-verify').scrollIntoView({block:'center'});
+  }),button('下载单元格证据',async()=>{
+    const ticket=viewTicket(), descriptor=await cellDescriptor();checkView(ticket);
+    downloadText('newera-table-cells.json',JSON.stringify(descriptor,null,2),'application/json');
+  }));
+  scroller.append(table);container.replaceChildren(scroller,summary,location,map,controls);
+}
+
 $('cpu-lookup-mode').addEventListener('change',event=>{
   const text=event.target.value==='text';
   for(const id of ['cpu-preview-tantivy','cpu-preview-bm25s','cpu-contextual','cpu-aliases'])$(id).disabled=!text;
@@ -1192,7 +1285,7 @@ $('cpu-preview-run').addEventListener('click',event=>action(event.currentTarget,
       output.append(button('核验本次证据',async()=>{
         const ticket=viewTicket();
         const result=await api('/v1/query/verify-evidence-pack',descriptor);checkView(ticket);
-        note('pack-verification',`已重新核验 ${result.verified_spans} 段原文及来源。`);
+        note('pack-verification',verificationMessage(result));
         $('evidence-verify').scrollIntoView({block:'center'});
       }));
       panel.append(title,entries,
@@ -1239,21 +1332,13 @@ $('cpu-preview-run').addEventListener('click',event=>action(event.currentTarget,
         card.append(location);
       }
       if(provenance?.table){
-        const details=document.createElement('div');details.className='source-table';
-        card.append(button('查看原表行列',async()=>{
+        const details=document.createElement('div');
+        card.append(button('查看表格与引用单元格',async()=>{
           const ticket=viewTicket();
-          const result=await api('/v1/query/table',{dataset_id:dataset,record_id:hit.record_stable_id});
+          const reference={dataset_id:dataset,record_id:hit.record_stable_id};
+          const result=await api('/v1/query/table',reference);
           checkView(ticket);if(!card.isConnected)return;
-          const table=document.createElement('table'), caption=table.createCaption();
-          caption.textContent=sourceLabel(result.source);
-          for(const cells of result.rows){
-            const row=table.insertRow();
-            for(const value of cells)row.insertCell().textContent=value;
-          }
-          const location=document.createElement('p');
-          location.className='meta';
-          location.textContent=`页内区域 ${result.source.bbox.join(', ')} pt · SHA-256 ${result.content_sha256}`;
-          details.replaceChildren(location,table);
+          drawCellTable(details,result,reference,query);
         }),details);
       }
       if(hit.context?.length){
@@ -1276,7 +1361,7 @@ $('verify-pack').addEventListener('click',event=>action(event.currentTarget,asyn
   const ticket=viewTicket();$('pack-verification').textContent='';
   const payload=JSON.parse(await file.text());checkView(ticket);
   const result=await api('/v1/query/verify-evidence-pack',payload);checkView(ticket);
-  note('pack-verification',`已重新核验 ${result.verified_spans} 段原文及来源。`);
+  note('pack-verification',verificationMessage(result));
 }));
 $('cpu-lab-run').addEventListener('click',event=>action(event.currentTarget,async()=>{
   const dataset=discovery.dataset, selected=[...discovery.selected];
@@ -1779,7 +1864,8 @@ MARKUP = """<!doctype html>
 <label class="field" for="upload-files">文档或源码（PDF 需安装扩展）</label>
 <input id="upload-files" type="file" accept=".md,.txt,.rst,.py,.rs,.cpp,.js,.ts,.pdf" multiple>
 <details><summary>PDF 提取设置</summary>
-<label class="field"><input id="upload-tables" type="checkbox" disabled> 提取有网格线的表格</label>
+<label class="field"><input id="upload-tables" type="checkbox" disabled> 提取数字 PDF 的有线表格</label>
+<label class="field"><input id="upload-scan-tables" type="checkbox" disabled> 恢复扫描页的完整网格（需选择 OCR 语言）</label>
 <fieldset><legend>为无文本层的页启用 OCR（最多三种语言）</legend><div id="upload-ocr"></div></fieldset>
 <p id="upload-extract-state" class="muted subtle">加载授权资料集后检查可用的 PDF 工具。</p></details>
 <details><summary>撤回现有资料</summary>
@@ -1795,7 +1881,7 @@ MARKUP = """<!doctype html>
 <div class="stack"><section id="evidence-search" class="card evidence-step"><h2>检索原文</h2><p id="evidence-status" class="status" role="status"></p>
 <p id="evidence-scope" class="muted subtle">接入资料后可直接检索本批，也可以从来源范围选择记录。</p><label class="field" for="cpu-preview-query">在已勾选的记录中查关键词</label><select id="cpu-lookup-mode" aria-label="速查类型"><option value="text">正文</option><option value="path">文件名或路径</option><option value="symbol">代码符号</option></select><input id="cpu-preview-query" maxlength="512"><label class="field" for="cpu-document-kind">文档范围</label><select id="cpu-document-kind">
 <option value="all">所选资料</option><option value="pdf_text">PDF 文本页</option>
-<option value="tesseract">扫描识别页</option><option value="pdfplumber">结构化表格</option></select><label class="field"><input type="checkbox" id="cpu-lookup-fuzzy" disabled> 使用 RapidFuzz 容错名称匹配</label><label class="field"><input type="checkbox" id="cpu-preview-context"> 附上同一记录的相邻片段</label><label class="field"><input type="checkbox" id="cpu-preview-tantivy"> 使用 Tantivy 补充中文与拼写召回</label><details><summary>召回与去重选项</summary><label class="field"><input id="cpu-contextual" type="checkbox"> 让文件路径和来源家族参与匹配</label><label class="field" for="cpu-aliases">可选查询别名，每行一条，最多三条</label><textarea id="cpu-aliases" maxlength="390"></textarea><label class="field" for="cpu-max-per-record">每条记录最多返回多少片段</label><input id="cpu-max-per-record" type="number" min="1" max="25"><label class="field"><input id="cpu-suppress-overlap" type="checkbox"> 折叠同一记录中高度重叠的片段</label></details><label class="field"><input type="checkbox" id="cpu-preview-bm25s"> 使用 BM25S 补充本地关键词召回</label><label class="field" for="cpu-evidence-budget">可选证据包字节预算</label><input id="cpu-evidence-budget" type="number" min="256" max="8192"><button type="button" id="cpu-preview-run">查找原文</button><div id="cpu-preview-results" aria-live="polite"></div></section>
+<option value="tesseract">扫描识别页</option><option value="table">全部结构化表格</option><option value="scan_grid">扫描表格</option><option value="pdfplumber">数字 PDF 表格</option></select><label class="field"><input type="checkbox" id="cpu-lookup-fuzzy" disabled> 使用 RapidFuzz 容错名称匹配</label><label class="field"><input type="checkbox" id="cpu-preview-context"> 附上同一记录的相邻片段</label><label class="field"><input type="checkbox" id="cpu-preview-tantivy"> 使用 Tantivy 补充中文与拼写召回</label><details><summary>召回与去重选项</summary><label class="field"><input id="cpu-contextual" type="checkbox"> 让文件路径和来源家族参与匹配</label><label class="field" for="cpu-aliases">可选查询别名，每行一条，最多三条</label><textarea id="cpu-aliases" maxlength="390"></textarea><label class="field" for="cpu-max-per-record">每条记录最多返回多少片段</label><input id="cpu-max-per-record" type="number" min="1" max="25"><label class="field"><input id="cpu-suppress-overlap" type="checkbox"> 折叠同一记录中高度重叠的片段</label></details><label class="field"><input type="checkbox" id="cpu-preview-bm25s"> 使用 BM25S 补充本地关键词召回</label><label class="field" for="cpu-evidence-budget">可选证据包字节预算</label><input id="cpu-evidence-budget" type="number" min="256" max="8192"><button type="button" id="cpu-preview-run">查找原文</button><div id="cpu-preview-results" aria-live="polite"></div></section>
 <section id="evidence-verify" class="card evidence-step"><h2>核验并复用证据</h2>
 <p class="muted subtle">可立即核验本次检索的引用，也可导入之前下载的 JSON，重新检查引用和当前授权。</p><label class="field">证据包文件 <input id="pack-file" type="file" accept=".json,application/json"></label><button type="button" id="verify-pack">核对原文和权限</button><p id="pack-verification" aria-live="polite"></p></section>
 <section id="research-branch" class="card"><h2>研究与评测</h2><details><summary>多步证据研究</summary><label class="field" for="research-steps">每行一个子问题，或输入包含依赖关系的步骤 JSON</label><textarea id="research-steps" maxlength="16000"></textarea><label class="field" for="research-engine">检索引擎</label><select id="research-engine"><option value="sqlite">SQLite</option><option value="bm25s">BM25S</option><option value="hybrid">SQLite + BM25S</option></select><label class="field" for="research-diversity">多样性强度（可选 Pyversity）</label><input id="research-diversity" type="range" min="0" max="1" step="0.1" value="0"><label class="field" for="research-budget">证据预算（字节）</label><input id="research-budget" type="number" min="256" max="8192" value="2048"><button id="research-run" type="button">运行研究方案</button><div id="research-results" aria-live="polite"></div><label class="field">复核已下载的研究记录 <input type="file" id="research-file" accept=".json"></label><button id="research-replay" type="button">重新核验方案和证据</button><p id="research-verdict" aria-live="polite"></p></details><details><summary>CPU 引擎对照</summary><label class="field" for="cpu-lab-cases">每行一个问题，或带标注的 JSON 数组</label><textarea id="cpu-lab-cases" maxlength="16000"></textarea><label class="field"><input type="checkbox" id="lab-sqlite" checked> SQLite</label><label class="field"><input type="checkbox" id="lab-tantivy"> Tantivy</label><label class="field"><input type="checkbox" id="lab-bm25s"> BM25S</label><label class="field" for="cpu-lab-k">Top K</label><input id="cpu-lab-k" type="number" min="1" max="25" value="5"><button type="button" id="cpu-lab-run">测量已选范围</button><div id="cpu-lab-results" aria-live="polite"></div></details></section>

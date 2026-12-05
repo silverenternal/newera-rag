@@ -1,5 +1,4 @@
 """Isolated local PDF extraction worker. Coordinates use a top-left origin."""
-from collections import defaultdict
 import csv
 from io import BytesIO, StringIO
 import json
@@ -8,21 +7,24 @@ import resource
 import subprocess
 import sys
 
+from newera.nlp_flow.components.research.training.data.governance.product.catalog import scan_grid
 
-def _ocr(raw: bytes, page: int, languages: list[str]) -> tuple[str, dict]:
-    image = subprocess.run(
+
+def _render(raw: bytes, page: int) -> bytes:
+    return subprocess.run(
         ["pdftoppm", "-f", str(page), "-l", str(page), "-singlefile", "-scale-to", "2200",
          "-gray", "-png", "-"],
         input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=4,
     ).stdout
+
+
+def _words(image: bytes, languages: list[str]) -> tuple[list[scan_grid.Word], tuple[int, int]]:
     environment = {**os.environ, "OMP_THREAD_LIMIT": "1"}
     tsv = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", "+".join(languages), "tsv"],
         input=image, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=6, env=environment,
     ).stdout.decode()
-    tokens = defaultdict(list)
-    confidence = []
-    boxes = []
+    words = []
     width = height = 0
     for row in csv.DictReader(StringIO(tsv), delimiter="\t", quoting=csv.QUOTE_NONE):
         if row["level"] == "1":
@@ -30,17 +32,72 @@ def _ocr(raw: bytes, page: int, languages: list[str]) -> tuple[str, dict]:
         if row["level"] != "5" or not row["text"] or not row["text"].strip():
             continue
         key = tuple(int(row[field]) for field in ("block_num", "par_num", "line_num"))
-        tokens[key].append(row["text"].strip())
-        confidence.append(float(row["conf"]))
         x, y, w, h = (int(row[field]) for field in ("left", "top", "width", "height"))
-        boxes.append((x, y, x + w, y + h))
-    source = {"method": "tesseract", "languages": languages}
-    if boxes and width > 0 and height > 0:
-        box = [min(box[0] for box in boxes) / width, min(box[1] for box in boxes) / height,
-               max(box[2] for box in boxes) / width, max(box[3] for box in boxes) / height]
-        source.update(bbox=[round(value, 5) for value in box], bbox_units="page_fraction",
-                      mean_word_confidence=round(sum(confidence) / len(confidence), 1))
-    return "\n".join(" ".join(line) for line in tokens.values()), source
+        confidence = float(row["conf"])
+        if w > 0 and h > 0 and 0 <= confidence <= 100:
+            words.append(scan_grid.Word(key, row["text"].strip(), (x, y, x + w, y + h), confidence))
+    return words, (width, height)
+
+
+def _serialize(rows):
+    output = StringIO(newline="")
+    csv.writer(output).writerows(rows)
+    return output.getvalue()
+
+
+def _scanned(raw: bytes, number: int, languages: list[str], detect_tables: bool, remaining: int, *,
+             table_only: bool = False):
+    raster = _render(raw, number)
+    grids, warnings = [], []
+    if detect_tables:
+        from PIL import Image
+
+        with Image.open(BytesIO(raster)) as rendered:
+            grayscale = rendered.convert("L")
+        grids, incomplete = scan_grid.detect(grayscale)
+        if incomplete:
+            warnings.append("incomplete_scan_grid")
+        if len(grids) > min(remaining, 8):
+            warnings.append("some_tables_omitted")
+        grids = grids[:min(remaining, 8)]
+        if grids:
+            cleaned = BytesIO()
+            scan_grid.erase(grayscale, grids).save(cleaned, "PNG")
+            raster = cleaned.getvalue()
+        elif not warnings:
+            warnings.append("no_supported_scan_grid")
+
+    source = {"method": "tesseract", "languages": languages, "page": number}
+    if table_only and not grids:
+        return "", source, [], warnings
+    words, size = _words(raster, languages)
+    if words and all(size):
+        boxes = [item.box for item in words]
+        box = (min(box[0] for box in boxes), min(box[1] for box in boxes),
+               max(box[2] for box in boxes), max(box[3] for box in boxes))
+        source.update(bbox=scan_grid.normalized_box(box, size), bbox_units="page_fraction",
+                      mean_word_confidence=round(sum(word.confidence for word in words) / len(words), 1))
+
+    parts = []
+    for index, grid in enumerate(grids if all(size) else [], 1):
+        rows, locations, ambiguous = scan_grid.cells(grid, words, size)
+        text = _serialize(rows)
+        if not any(cell for row in rows for cell in row) or len(text.encode()) > 16 * 1024:
+            if "some_tables_omitted" not in warnings:
+                warnings.append("some_tables_omitted")
+            continue
+        horizontal, vertical = grid
+        box = (vertical[0].at, horizontal[0].at, vertical[-1].at, horizontal[-1].at)
+        table = {"method": "scan_grid", "page": number, "table": index, "bbox": scan_grid.normalized_box(box, size),
+                 "bbox_units": "page_fraction", "rows": len(rows), "columns": len(rows[0]),
+                 "languages": languages, "ambiguous_words": ambiguous}
+        parts.append({"text": text, "source": table, "locations": locations, "preview_rows": [row[:8] for row in rows[:4]]})
+        if ambiguous and "unassigned_scan_words" not in warnings:
+            warnings.append("unassigned_scan_words")
+        if any(location["mean_word_confidence"] is not None and location["mean_word_confidence"] < 70
+               for row in locations for location in row) and "low_confidence_scan_cells" not in warnings:
+            warnings.append("low_confidence_scan_cells")
+    return scan_grid.reading(words), source, parts, warnings
 
 
 def _tables(page, number: int, remaining: int):
@@ -53,21 +110,31 @@ def _tables(page, number: int, remaining: int):
         if (not 2 <= len(rows) <= 200 or not 2 <= len(rows[0]) <= 30
                 or len(rows) * len(rows[0]) > 1000 or not any(cell for row in rows for cell in row)):
             continue
-        output = StringIO(newline="")
-        writer = csv.writer(output)
-        writer.writerows(rows)
-        text = output.getvalue()
+        text = _serialize(rows)
         if len(text.encode()) > 16 * 1024:
             continue
         x0, top, x1, bottom = table.bbox
         source = {"method": "pdfplumber", "page": number, "table": index,
                   "bbox": [round(value, 2) for value in (x0, top, x1, bottom)], "bbox_units": "pdf_points",
                   "rows": len(rows), "columns": len(rows[0])}
-        parts.append({"text": text, "source": source})
+        locations = [[{"bbox": [round(value, 2) for value in box] if box else None} for box in row.cells]
+                     for row in table.rows]
+        parts.append({"text": text, "source": source, "locations": locations,
+                      "preview_rows": [[cell or "" for cell in row[:8]] for row in rows[:4]]})
     return parts, "some_tables_omitted" if len(parts) < len(found) else None
 
 
-def extract(raw: bytes, languages: list[str], tables: bool) -> dict:
+def _has_raster(page) -> bool:
+    resources = page.get("/Resources")
+    if not resources:
+        return False
+    xobjects = resources.get_object().get("/XObject")
+    if not xobjects:
+        return False
+    return any(item.get_object().get("/Subtype") == "/Image" for item in xobjects.get_object().values())
+
+
+def extract(raw: bytes, languages: list[str], tables: bool, scan_tables: bool = False) -> dict:
     from pypdf import PdfReader
 
     reader = PdfReader(BytesIO(raw))
@@ -88,21 +155,25 @@ def extract(raw: bytes, languages: list[str], tables: bool) -> dict:
             content = page.extract_text() or ""
             source = {"method": "pdf_text", "page": number}
             status = {"page": number, "warnings": []}
+            found = []
             if not content.strip() and languages:
-                content, source = _ocr(raw, number, languages)
-                source["page"] = number
+                content, source, found, warnings = _scanned(raw, number, languages, scan_tables, 32 - total_tables)
+                status["warnings"].extend(warnings)
+            else:
+                if layout is not None:
+                    found, warning = _tables(layout.pages[number - 1], number, 32 - total_tables)
+                    if warning:
+                        status["warnings"].append(warning)
+                if not found and scan_tables and _has_raster(page):
+                    _, _, found, warnings = _scanned(raw, number, languages, True, 32 - total_tables, table_only=True)
+                    status["warnings"].extend(warnings)
             if content.strip():
                 parts.append({"text": content, "source": source})
             else:
                 status["warnings"].append("no_text_after_ocr" if languages else "no_text_layer")
             status["method"] = source["method"] if content.strip() else "omitted"
-            found = []
-            if layout is not None:
-                found, warning = _tables(layout.pages[number - 1], number, 32 - total_tables)
-                parts.extend(found)
-                total_tables += len(found)
-                if warning:
-                    status["warnings"].append(warning)
+            parts.extend(found)
+            total_tables += len(found)
             status["tables"] = len(found)
             report.append(status)
             size += (len(content.encode()) if content.strip() else 0) + sum(len(part["text"].encode()) for part in found)
@@ -121,7 +192,7 @@ def main() -> None:
     options = json.loads(sys.argv[1])
     raw = sys.stdin.buffer.read(524289)
     try:
-        payload = extract(raw, options["ocr_languages"], options["tables"])
+        payload = extract(raw, options["ocr_languages"], options["tables"], options.get("scan_tables", False))
     except (OSError, subprocess.SubprocessError):
         payload = {"error": "OCR renderer or recognizer failed; check installed languages or use a smaller batch"}
     except ValueError as error:

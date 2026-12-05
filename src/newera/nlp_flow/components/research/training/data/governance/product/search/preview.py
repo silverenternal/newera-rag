@@ -11,6 +11,7 @@ from time import monotonic
 from pathlib import Path
 from typing import Any
 
+from ...provenance.identity import canonical_json
 from ...policy.contract import Purpose, decide_access, local_reviewer_id
 from ...runtime.store import GovernanceStore
 from ..catalog.scoped_snapshot import scoped_catalog
@@ -85,7 +86,7 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     aliases = request.get("query_aliases", [])
     per_record = request.get("max_per_record")
     suppress_overlap = request.get("suppress_overlap", False)
-    if (document_kind not in ("all", "pdf_text", "tesseract", "pdfplumber")
+    if (document_kind not in ("all", "pdf_text", "tesseract", "pdfplumber", "scan_grid", "table")
             or type(contextual) is not bool or type(suppress_overlap) is not bool
             or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
             or not isinstance(aliases, list) or len(aliases) > 3
@@ -106,7 +107,8 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     depth = max(depth, limit)
     with authorized_chunks(root, database, dataset, record_ids) as (store, generation, chunks, scope):
         if document_kind != "all":
-            chunks = [row for row in chunks if row["citation"].get("document_source", {}).get("method") == document_kind]
+            methods = {"pdfplumber", "scan_grid"} if document_kind == "table" else {document_kind}
+            chunks = [row for row in chunks if row["citation"].get("document_source", {}).get("method") in methods]
         supplemental = None
         matches: dict[str, dict] = {}
         if mode == "text":
@@ -180,7 +182,7 @@ def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
     with authorized_chunks(root, database, dataset, records) as (store, _, chunks, _):
         chunks.sort(key=lambda row: row["start_char"])
         source = chunks[0]["citation"].get("document_source", {}) if chunks else {}
-        if source.get("method") != "pdfplumber" or "table" not in source:
+        if source.get("method") not in {"pdfplumber", "scan_grid"} or "table" not in source:
             raise ValueError("record is not an extracted table")
         text = ""
         for row in chunks:
@@ -198,5 +200,13 @@ def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
         rows = list(csv.reader(StringIO(text, newline="")))
         if len(rows) != source["rows"] or max(map(len, rows), default=0) != source["columns"]:
             raise PermissionError("table structure does not match the source")
-        return {"schema": "newera-table-evidence-v1", "source": source,
+        locations = manifest.get("table_cells")
+        layout_sha = source.get("cell_layout_sha256")
+        if locations is not None or layout_sha is not None:
+            if (not isinstance(locations, list) or len(locations) != len(rows)
+                    or any(not isinstance(line, list) or len(line) != len(row)
+                           for line, row in zip(locations, rows))
+                    or hashlib.sha256(canonical_json(locations)).hexdigest() != layout_sha):
+                raise PermissionError("table cell geometry does not match the source")
+        return {"schema": "newera-table-evidence-v1", "source": source, "cell_locations": locations,
                 "citation": chunks[0]["citation"], "rows": rows, "content_sha256": sha}

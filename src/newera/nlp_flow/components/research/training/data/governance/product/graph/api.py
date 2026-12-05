@@ -310,6 +310,18 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         finally:
             cpu_preview_lock.release()
 
+    async def local_table_evidence(request: Request) -> Response:
+        from ..search.table_evidence import build_cells
+
+        body = await _body(request)
+        if not cpu_preview_lock.acquire(blocking=False):
+            return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
+        try:
+            workspace = current_runtime_context().require_project_root()
+            return JSONResponse(await run_in_threadpool(build_cells, workspace, catalog, body))
+        finally:
+            cpu_preview_lock.release()
+
     async def local_documents(request: Request) -> Response:
         if not local_upload_lock.acquire(blocking=False):
             return JSONResponse({"error": "local_upload_busy"}, status_code=409)
@@ -1255,6 +1267,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/scope/coverage/jobs/{run_id}", source_coverage_status, methods=["GET"]),
         Route("/v1/local-upload/capabilities", local_extractors, methods=["GET"]),
         Route("/v1/query/table", local_table, methods=["POST"]),
+        Route("/v1/query/table/evidence", local_table_evidence, methods=["POST"]),
         Route("/v1/local-upload/collections", local_collections, methods=["GET"]),
         Route("/v1/local-upload/review", local_documents, methods=["POST"]),
         Route("/v1/local-upload/apply", local_documents, methods=["POST"]),

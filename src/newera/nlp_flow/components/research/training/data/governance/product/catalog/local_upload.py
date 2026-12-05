@@ -44,6 +44,7 @@ _LANGUAGE = re.compile(r"(?:script/)?[A-Za-z][A-Za-z0-9_]{0,39}\Z")
 class DocumentPart:
     text: str
     source: dict
+    locations: list | None = None
 
     def text_sha256(self) -> str:
         return hashlib.sha256(self.text.encode()).hexdigest()
@@ -173,18 +174,21 @@ def capabilities() -> dict:
             pass
     return {"pdf_text": pdf, "pdf_tables": pdf and all(find_spec(module) is not None
                                                         for module in ("pdfplumber", "pdfminer", "pypdfium2", "PIL")),
-            "ocr_languages": languages}
+            "ocr_languages": languages, "scan_tables": bool(languages) and find_spec("PIL") is not None}
 
 
 def _pdf_options(value: object) -> dict:
-    if not isinstance(value, dict) or set(value) - {"tables", "ocr_languages"}:
+    if not isinstance(value, dict) or set(value) - {"tables", "ocr_languages", "scan_tables"}:
         raise ValueError("invalid PDF extraction options")
     tables, languages = value.get("tables", False), value.get("ocr_languages", [])
+    scan_tables = value.get("scan_tables", False)
+    if type(scan_tables) is not bool or (scan_tables and not languages):
+        raise ValueError("scanned table extraction requires at least one OCR language")
     if (type(tables) is not bool or not isinstance(languages, list) or len(languages) > 3
             or any(not isinstance(lang, str) or not _LANGUAGE.fullmatch(lang) for lang in languages)
             or len(set(languages)) != len(languages)):
         raise ValueError("choose up to three distinct installed OCR languages")
-    return {"tables": tables, "ocr_languages": languages}
+    return {"tables": tables, "ocr_languages": languages, **({"scan_tables": True} if scan_tables else {})}
 
 
 def _extract_pdf(raw: bytes, deadline: float, options: dict) -> dict:
@@ -234,8 +238,14 @@ def _extract(name: str, raw: bytes, deadline: float, options: dict) -> tuple[dic
         ref = f"{name}#page={source['page']}"
         if "table" in source:
             ref += f"&table={source['table']}"
-        parts[ref] = DocumentPart(item["text"], source)
-        previews.append({"ref": ref, "source": source, "sample": item["text"][:240]})
+        locations = item.get("locations")
+        if locations is not None:
+            source["cell_layout_sha256"] = _digest(locations)
+        parts[ref] = DocumentPart(item["text"], source, locations)
+        preview = {"ref": ref, "source": source, "sample": item["text"][:240]}
+        if "preview_rows" in item:
+            preview["preview_rows"] = [[cell[:96] for cell in row] for row in item["preview_rows"]]
+        previews.append(preview)
     return parts, {"pages": extracted["page_count"], "kind": "document", "pdf_options": options,
                    "page_report": extracted["report"], "extractions": previews}
 
@@ -269,6 +279,8 @@ def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict[str, Docume
                 raise ValueError("PDF upload requires newera-rag[pdf]")
             if options["tables"] and not available["pdf_tables"]:
                 raise ValueError("table extraction requires newera-rag[pdf-layout]")
+            if options.get("scan_tables") and not available["scan_tables"]:
+                raise ValueError("scanned tables require Pillow, Poppler, Tesseract and language data")
             if set(options["ocr_languages"]) - set(available["ocr_languages"]):
                 raise ValueError("OCR requires Poppler, Tesseract and the selected language data")
         parts, metadata = _extract(name, raw, deadline, options)
@@ -300,6 +312,24 @@ def _legacy_payload(prepared: dict) -> str | None:
     return _digest(previous)
 
 
+def _previous_layout_payload(prepared: dict) -> str | None:
+    """Preserve existing receipts created before cell geometry was recorded."""
+    previous = {}
+    for name, (metadata, parts) in prepared.items():
+        if metadata.get("pdf_options", {}).get("scan_tables"):
+            return None
+        if not any(part.locations is not None for part in parts.values()):
+            previous[name] = metadata
+            continue
+        sources = {ref: {key: value for key, value in part.source.items() if key != "cell_layout_sha256"}
+                   for ref, part in parts.items()}
+        previous[name] = {**metadata,
+                          "parts_sha256": _digest({ref: [part.text_sha256(), sources[ref]] for ref, part in parts.items()}),
+                          "extractions": [{"ref": item["ref"], "source": sources[item["ref"]], "sample": item["sample"]}
+                                          for item in metadata["extractions"]]}
+    return _digest(previous)
+
+
 def _plan(store, dataset, prepared, registry_revision, payload):
     generation = store.generation() if store else 0
     changes = []
@@ -316,8 +346,10 @@ def _plan(store, dataset, prepared, registry_revision, payload):
         sources = {ref: json.loads(row["document_source"] or "{}") for ref, row in active.items()}
         options = metadata.get("pdf_options")
         if options is not None:
-            if not options["tables"] and any("table" in source for source in sources.values()):
+            if not options["tables"] and any(source.get("method") == "pdfplumber" for source in sources.values()):
                 raise ValueError("enable table extraction when replacing a PDF with existing tables")
+            if not options.get("scan_tables") and any(source.get("method") == "scan_grid" for source in sources.values()):
+                raise ValueError("enable scanned table extraction when replacing a PDF with existing scanned tables")
             if not options["ocr_languages"] and any(source.get("method") == "tesseract" and ref not in parts
                                                      for ref, source in sources.items()):
                 raise ValueError("select an OCR language when replacing a PDF with existing scanned pages")
@@ -368,7 +400,7 @@ def apply(root: Path, database: Path, request: dict) -> dict:
             prior = conn.execute("SELECT * FROM local_upload_receipts WHERE id=?", (approval,)).fetchone()
             if prior is not None:
                 if (prior["dataset"] != dataset or (prior["payload"] != payload
-                        and prior["payload"] != _legacy_payload(prepared))):
+                        and prior["payload"] not in (_legacy_payload(prepared), _previous_layout_payload(prepared)))):
                     raise PermissionError("approval is bound to another upload")
                 conn.commit()
                 return {**json.loads(prior["result"]), "replayed": True}
@@ -393,6 +425,8 @@ def apply(root: Path, database: Path, request: dict) -> dict:
                               "source_grant_sha256": _digest({"dataset": dataset, "expiry": expiry}), "content": text}
                     if part.source:
                         record["document_source"] = part.source
+                    if part.locations is not None:
+                        record["table_cells"] = part.locations
                     language = _LANGUAGES.get(PurePosixPath(name).suffix.casefold())
                     if language:
                         record["language"] = language

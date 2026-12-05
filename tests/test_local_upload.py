@@ -281,3 +281,115 @@ def test_pdf_table_is_searchable_and_reconstructed_through_authorized_endpoint(w
     _, withdraw = stage(client, withdraw=["measurements.pdf"])
     checked(post(client, "apply", **withdraw))
     checked(client.post("/v1/query/table", json=ref), 403)
+
+
+def scanned_tables_pdf(*, partial=False):
+    """Build a raster-only fixture, with grid geometry known independently of OCR."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    raster = Image.new("L", (1150, 840), 255)
+    draw = ImageDraw.Draw(raster)
+    try:
+        font = ImageFont.load_default(size=39)
+    except TypeError:
+        pytest.skip("scalable Pillow test font required")
+
+    def table(xs, ys, rows, broken=False):
+        for y in ys:
+            draw.line((xs[0], y, xs[-1], y), fill=0, width=4)
+        for index, x in enumerate(xs):
+            top = ys[1] if broken and index == 1 else ys[0]
+            draw.line((x, top, x, ys[-1]), fill=0, width=4)
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row):
+                if value:
+                    draw.text((xs[c] + 16, ys[r] + 20), value, fill=0, font=font)
+
+    table([106, 382, 640, 1020], [88, 184, 280, 376],
+          [["Material", "Yield", "Status"], ["Copper", "94 percent", "Accepted"], ["Indigo", "", "Pending"]],
+          broken=partial)
+    if not partial:
+        table([155, 470, 820], [500, 590, 680], [["Metric", "Score"], ["Titanium", "81 points"]])
+    result = BytesIO()
+    raster.save(result, format="PDF", resolution=144)
+    return result.getvalue()
+
+
+def scan_options(client):
+    pytest.importorskip("pypdf")
+    pytest.importorskip("PIL")
+    capabilities = checked(client.get("/v1/local-upload/capabilities"))
+    languages = [lang for lang in ("eng", "afr") if lang in capabilities["ocr_languages"]]
+    if not capabilities["scan_tables"] or not languages:
+        pytest.skip("scan tables require Poppler and English or Afrikaans Tesseract data")
+    return {"scan_tables": True, "ocr_languages": languages[:1]}
+
+
+def test_scanned_grids_link_cells_from_preview_to_portable_evidence(workspace):
+    client, _ = workspace
+    fixture = file("lab-grid.pdf", scanned_tables_pdf())
+    pdf_options = scan_options(client)
+    plan, payload = stage(client, files=[fixture], pdf_options=pdf_options)
+    change = plan["changes"][0]
+    assert change["page_report"][0]["tables"] == 2
+    first, second = [part for part in change["extractions"] if part["source"]["method"] == "scan_grid"]
+    assert [[value.casefold() for value in row] for row in first["preview_rows"]] == [
+        ["material", "yield", "status"], ["copper", "94 percent", "accepted"], ["indigo", "", "pending"]
+    ]
+    assert second["preview_rows"] == [["Metric", "Score"], ["Titanium", "81 points"]]
+    assert first["source"]["bbox"] == pytest.approx([106 / 1150, 88 / 840, 1020 / 1150, 376 / 840], abs=0.005)
+    receipt = checked(post(client, "apply", **payload))
+    selected = [row["record_id"] for row in receipt["records"]]
+    query = {"dataset_id": "lab", "record_ids": selected, "query": "Copper", "document_kind": "table"}
+    hit, = checked(client.post("/v1/query/preview", json=query))["hits"]
+    assert hit["citation"]["document_source"]["method"] == "scan_grid"
+    ref = {"dataset_id": "lab", "record_id": hit["record_stable_id"]}
+    table = checked(client.post("/v1/query/table", json=ref))
+    assert table["rows"] == first["preview_rows"]
+    evidence = "/v1/query/table/evidence"
+    checked(client.post(evidence, json={**ref, "cells": [[3, 2]]}), 400)
+    pack = checked(client.post(evidence, json={**ref, "cells": [[2, 2], [1, 2]]}))
+    assert [cell["text"] for cell in pack["cells"]] == ["Yield", "94 percent"]
+    cell = pack["cells"][1]
+    assert cell["bbox"] == pytest.approx([382 / 1150, 184 / 840, 640 / 1150, 280 / 840], abs=0.005)
+    assert 0 < cell["mean_word_confidence"] <= 100
+
+    verify = "/v1/query/verify-evidence-pack"
+    descriptor = {"dataset_id": "lab", "record_ids": [ref["record_id"]], "pack": pack}
+    assert checked(client.post(verify, json=descriptor))["verified_cells"] == 2
+    tampered = json.loads(json.dumps(descriptor))
+    tampered["pack"]["cells"][1]["bbox"][0] += 0.1
+    checked(client.post(verify, json=tampered), 403)
+    checked(post(client, "review", files=[fixture], pdf_options={"ocr_languages": pdf_options["ocr_languages"]}), 422)
+    _, repeat = stage(client, files=[fixture], pdf_options=pdf_options)
+    assert len(checked(post(client, "apply", **repeat))["kept_records"]) == 3
+    assert checked(client.post(verify, json=descriptor))["verified_cells"] == 2
+    _, revocation = stage(client, withdraw=["lab-grid.pdf"])
+    checked(post(client, "apply", **revocation))
+    checked(client.post(verify, json=descriptor), 403)
+
+
+def test_incomplete_scanned_grid_retains_page_ocr_without_asserting_cells(workspace):
+    client, _ = workspace
+    options = scan_options(client)
+    plan, _ = stage(client, files=[file("merged.pdf", scanned_tables_pdf(partial=True))], pdf_options=options)
+    change = plan["changes"][0]
+    assert [part["source"]["method"] for part in change["extractions"]] == ["tesseract"]
+    assert "incomplete_scan_grid" in change["page_report"][0]["warnings"]
+
+
+def test_scanned_grid_with_existing_text_layer_preserves_native_page(workspace):
+    from pypdf import PdfReader, PdfWriter, Transformation
+
+    client, _ = workspace
+    options = scan_options(client)
+    writer = PdfWriter(clone_from=PdfReader(BytesIO(scanned_tables_pdf())))
+    note = PdfReader(BytesIO(pdf("Source cover line"))).pages[0]
+    writer.pages[0].merge_transformed_page(note, Transformation().translate(tx=54, ty=-101))
+    buffer = BytesIO()
+    writer.write(buffer)
+    plan, _ = stage(client, files=[file("searchable-scan.pdf", buffer.getvalue())], pdf_options=options)
+    parts = plan["changes"][0]["extractions"]
+    assert parts[0]["source"]["method"] == "pdf_text"
+    assert parts[0]["sample"] == "Source cover line"
+    assert sum(part["source"]["method"] == "scan_grid" for part in parts) == 2
