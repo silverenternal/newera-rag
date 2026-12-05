@@ -54,6 +54,16 @@ Install `python -m pip install '.[governance-web,tantivy,fuzzy]'` and restart th
 - **对照原生与 Tantivy** runs the current question twice under the same snapshot and filters, once with native retrieval and once with Tantivy enabled. It opens the comparison automatically so you can see which citations moved or appeared.
 - API clients can send `{"baseline":{"request_id":"…","publication_id":"…"},"candidate":{"request_id":"…","publication_id":"…"}}` to `POST /v1/query/compare`. Both publications must pass current authorization and refer to the same snapshot. Ranking overlap describes how the result lists differ. Use relevance judgments to compare retrieval quality.
 
+## Blind relevance review
+
+After comparing two published runs for the same question and snapshot, open **盲评相关性**. NewEra pools the first 25 chunks from each run, removes duplicate chunk IDs and presents source excerpts independently of retrieval order. Mark each excerpt as irrelevant, partially relevant or directly responsive. Leave uncertain excerpts unjudged. Long excerpts are clipped at 800 characters in the review.
+
+Set the cutoff and calculate P@K, RR@K, pooled recall, nDCG and Judged@K for both runs. The report shows annotation coverage so you can spot a thin judgment pool. The relevance threshold for binary metrics is grade 1. Unjudged chunks contribute zero gain, and pooled recall uses only the positively judged chunks in this pool. Results apply to the current question and pool.
+
+The JSON export contains judgments and metrics. Import it into the same review to resume annotations. The separate TREC qrels and run downloads can be used with [ir-measures](https://ir-measur.es/en/latest/). Pass metrics such as `P@5 RR@5 nDCG(dcg='exp-log2')@5 Judged@5` to reproduce scoring where the selected ir-measures provider supports those configurations.
+
+API clients can call `POST /v1/query/review` with the same two publication references as `/v1/query/compare`. Add `cutoff` (1–25) and `grades` (a mapping from pooled chunk ID to 0, 1 or 2) to score the current pool. The server rechecks access to both publications on every request.
+
 ## Optional Tantivy keyword recall
 
 Install with `python -m pip install '.[governance-rag,governance-web,tantivy]'` and restart the service. Select **加强关键词召回（Tantivy）** on the query page, or include `"tantivy_recall": true` inside the `request` object sent to `POST /v1/query`.

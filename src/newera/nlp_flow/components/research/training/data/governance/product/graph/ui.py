@@ -27,6 +27,8 @@ pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f4;border-radius
 .empty{padding:24px;border:1px dashed #c4d8cc;border-radius:9px;color:#657b6e;text-align:center}.hidden{display:none}
 .mini{font-size:12px;margin-top:5px}.out{max-height:380px}.pill{font-size:12px;color:#24644f;background:#e8f4ed;padding:3px 7px;border-radius:4px}
 #scope-results ul{list-style:none;margin:0;padding:0;display:grid;gap:9px}#scope-results label{display:flex;align-items:flex-start;gap:8px;min-width:0}
+.review-dialog{color:var(--text);background:var(--panel,#fff);border:1px solid var(--line,#ccc);border-radius:12px;width:min(860px,92vw);max-height:88vh;overflow:auto;padding:24px}
+.review-dialog::backdrop{background:#000b}.review-dialog ol{max-height:45vh;overflow:auto;padding-inline-start:1.5rem}.review-dialog li{margin-block:1rem}.review-dialog label{display:block;margin-block:.75rem}.review-dialog th,.review-dialog td{padding:.35rem .65rem;text-align:left}.review-dialog pre{white-space:pre-wrap}
 #scope-results input[type=checkbox]{width:auto;flex:none;margin:4px 0 0;padding:0}#scope-results span{min-width:0;overflow-wrap:anywhere}
 .history-item{display:grid;gap:5px;border-top:1px solid #dce7e1;padding:9px 0}.history-item span{overflow-wrap:anywhere;font-size:12px}
 .journey{grid-column:1/-1}.journey-links{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:8px;margin-top:14px}
@@ -522,6 +524,91 @@ async function discoverPage(next) {
 function clearComparison(){
   $('comparison-output').replaceChildren();
 }
+function downloadText(name,text,type='text/plain'){
+  const link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([text],{type}));link.download=name;link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+}
+function drawRelevance(dialog, references, pool){
+  const heading=document.createElement('h3');heading.textContent='盲评检索片段';
+  const guide=document.createElement('p');guide.textContent='按相关性标记片段。此处隐藏排名和检索引擎。';
+  const labeled=document.createElement('p');labeled.setAttribute('aria-live','polite');
+  const inspection=document.createElement('div');inspection.setAttribute('aria-live','polite');
+  const controls=new Map(), records=document.createElement('ol');
+  function readGrades(){
+    return Object.fromEntries([...controls].filter(([,select])=>select.value!=='').map(([id,select])=>[id,Number(select.value)]));
+  }
+  function update(){
+    labeled.textContent=`已标注 ${Object.keys(readGrades()).length} / ${pool.pool_size}`;
+    inspection.replaceChildren();
+  }
+  for(const [index, item] of pool.pool.entries()){
+    const row=document.createElement('li'), title=document.createElement('strong'), excerpt=document.createElement('pre');
+    title.textContent=item.source||item.chunk_id;
+    excerpt.textContent=item.excerpt+(item.excerpt_truncated?'…':'');
+    const label=document.createElement('label'), select=document.createElement('select');
+    label.textContent=`片段 ${index+1} 相关性 `;
+    for(const [value,text] of [['','未标注'],['0','无关'],['1','部分相关'],['2','直接回答']]){
+      const option=document.createElement('option');option.value=value;option.textContent=text;select.append(option);
+    }
+    label.append(select);row.append(title,excerpt,label);records.append(row);
+    controls.set(item.chunk_id,select);select.addEventListener('change',update);
+  }
+  const cutoffLabel=document.createElement('label'), cutoff=document.createElement('input');
+  cutoff.type='number';cutoff.min='1';cutoff.max='25';cutoff.value=String(Math.max(1,Math.min(pool.cutoff,pool.pool_size)));
+  cutoffLabel.textContent='评估前 K 个结果 ';cutoffLabel.append(cutoff);cutoff.addEventListener('input',update);
+  const fileLabel=document.createElement('label'), file=document.createElement('input');
+  file.type='file';file.accept='.json,application/json';fileLabel.textContent='导入已导出的标注 ';fileLabel.append(file);
+  file.addEventListener('change',async()=>{
+    const saved=file.files?.[0];if(!saved)return;
+    const epoch=viewEpoch;
+    try{
+      if(saved.size>256*1024)throw new Error('标注文件超过上限。');
+      const report=JSON.parse(await saved.text());if(epoch!==viewEpoch||!dialog.open)return;
+      if(report.schema!==pool.schema||report.snapshot_id!==pool.snapshot_id||report.query_sha256!==pool.query_sha256||
+         report.baseline_publication_id!==pool.baseline_publication_id||report.candidate_publication_id!==pool.candidate_publication_id)
+        throw new Error('此标注文件与当前查询或发布结果不匹配。');
+      const entries=Object.entries(report.grades||{});
+      if(!entries.length||entries.some(([id,grade])=>!controls.has(id)||![0,1,2].includes(grade)))
+        throw new Error('标注包含未知片段或无效等级。');
+      for(const select of controls.values())select.value='';
+      for(const [id,grade] of entries)controls.get(id).value=String(grade);
+      if(Number.isInteger(report.cutoff)&&report.cutoff>=1&&report.cutoff<=25)cutoff.value=String(report.cutoff);
+      update();
+    }catch(error){if(dialog.open)inspection.textContent=error.message;}
+    finally{file.value='';}
+  });
+  const evaluate=button('计算检索指标',async()=>{
+    const grades=readGrades();if(!Object.keys(grades).length)throw new Error('请至少标注一个片段。');
+    if(!cutoff.checkValidity()||!cutoff.value)throw new Error('K 必须在 1 到 25 之间。');
+    const report=await applyToCurrentView('/v1/query/review',{...references,cutoff:Number(cutoff.value),grades},value=>value);
+    if(!dialog.open)return;
+    if(Number(cutoff.value)!==report.cutoff||JSON.stringify(readGrades())!==JSON.stringify(grades))return;
+    const metrics=[['已标注覆盖率','judged_at_k'],['P','precision_at_k'],['候选池召回率','pooled_recall_at_k'],
+      ['RR','reciprocal_rank_at_k'],['nDCG','ndcg_at_k']];
+    const verdict=document.createElement('p');
+    verdict.textContent=report.complete_pool?'候选池已全部标注。':'候选池还有未标注片段，指标可能随标注变化。';
+    const table=document.createElement('table');
+    const header=table.insertRow();
+    for(const label of [`指标 @${report.cutoff}`,'基线','候选','候选减基线']){
+      const cell=document.createElement('th');cell.scope='col';cell.textContent=label;header.append(cell);
+    }
+    const format=value=>value===null?'—':value.toFixed(3);
+    for(const [label,key] of metrics){
+      const row=table.insertRow(), left=report.baseline[key], right=report.candidate[key];
+      for(const value of [label,format(left),format(right),format(left===null||right===null?null:right-left)])
+        row.insertCell().textContent=value;
+    }
+    inspection.replaceChildren(verdict,table,
+      button('导出标注与评估 JSON',async()=>downloadText('newera-relevance-review.json',JSON.stringify(report,null,2),'application/json')),
+      ...Object.entries(report.trec).map(([key,text])=>button(`下载 TREC ${key}`,async()=>downloadText(`newera-${key}.txt`,text))));
+  });
+  const close=document.createElement('button');close.textContent='关闭盲评';close.type='button';
+  close.addEventListener('click',()=>dialog.close());
+  dialog.addEventListener('close',()=>dialog.remove(),{once:true});
+  dialog.setAttribute('aria-label','盲评检索片段');
+  dialog.append(heading,guide,close,labeled,records,cutoffLabel,fileLabel,evaluate,inspection);update();
+}
 function drawComparison(report){
   clearComparison();
   const output=$('comparison-output');
@@ -536,11 +623,17 @@ function drawComparison(report){
       (row.candidate?.branches?.length?' · '+row.candidate.branches.join(', '):'');
     changes.append(item);
   }
+  if(report.same_query){
+    output.append(button('盲评相关性',async()=>{
+      const references={baseline:{...state.baseline},candidate:{...ref()}};
+      const pool=await applyToCurrentView('/v1/query/review',references,value=>value);
+      const dialog=document.createElement('dialog');
+      dialog.className='review-dialog';drawRelevance(dialog,references,pool);
+      output.append(dialog);dialog.showModal();
+    }));
+  }
   output.append(changes,button('导出对照 JSON',async()=>{
-    const link=document.createElement('a');
-    link.href=URL.createObjectURL(new Blob([JSON.stringify(report,null,2)],{type:'application/json'}));
-    link.download='newera-retrieval-comparison.json';link.click();
-    setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+    downloadText('newera-retrieval-comparison.json',JSON.stringify(report,null,2),'application/json');
   }));
 }
 function resetFor(refValue) {

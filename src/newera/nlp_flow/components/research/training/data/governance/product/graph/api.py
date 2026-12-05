@@ -864,9 +864,14 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
 
     async def compare_queries(request: Request) -> Response:
         from ..search.comparison import compare
+        from ..search.judgments import review
 
         body = await _body(request)
-        if set(body) != {"baseline", "candidate"} or any(not isinstance(ref, dict) for ref in body.values()):
+        is_review = request.url.path == "/v1/query/review"
+        extra = {"cutoff", "grades"} if is_review else set()
+        fields = {"baseline", "candidate"}
+        if (set(body) - fields - extra or not fields <= set(body)
+                or any(not isinstance(body[ref], dict) for ref in fields)):
             raise ValueError("comparison requires two publication references")
         baseline = _publication_reference(root, body["baseline"], extra=set())[1]
         candidate = _publication_reference(root, body["candidate"], extra=set())[1]
@@ -876,8 +881,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         def compare_authorized() -> dict:
             left = json.loads(service.read_scoped_query_by_publication(baseline, artifact_root=root))
             right = json.loads(service.read_scoped_query_by_publication(candidate, artifact_root=root))
-            return {**compare(left, right), "baseline_publication_id": baseline,
-                    "candidate_publication_id": candidate}
+            summary = review(left, right, body) if is_review else compare(left, right)
+            return {**summary, "baseline_publication_id": baseline, "candidate_publication_id": candidate}
 
         return JSONResponse(await run_in_threadpool(compare_authorized))
 
@@ -1153,6 +1158,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/query/status/{request_id}", status, methods=["GET"]),
         Route("/v1/query/read", read, methods=["POST"]), Route("/v1/query/dossier", dossier, methods=["POST"]),
         Route("/v1/query/compare", compare_queries, methods=["POST"]),
+        Route("/v1/query/review", compare_queries, methods=["POST"]),
         Route("/v1/query/lineage", lineage, methods=["POST"]), Route("/v1/query/evidence", evidence, methods=["POST"]),
         Route("/v1/query/evidence-bundle", evidence_bundle, methods=["POST"]),
         Route("/v1/query/context", context, methods=["POST"]),
