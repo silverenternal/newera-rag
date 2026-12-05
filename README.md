@@ -41,6 +41,12 @@ In **来源发现与导入**, choose **所有已授权记录**, discover and sel
 
 API clients can use `POST /v1/query/preview` with `dataset_id`, `record_ids`, `query`, optional `limit`, and optional `tantivy_recall`. Set `lookup_mode` to `text`, `path`, or `symbol`. Path and symbol searches accept `fuzzy_lookup: true` when RapidFuzz is installed. Set `include_context: true` to include adjacent chunks from the same record. Search covers up to 100 explicitly selected audit records, 2,048 chunks, and 8 MiB of text per request. Narrow the selection if the scope exceeds those limits.
 
+### Improve recall and reduce repeated evidence
+
+Open **召回与去重选项** under CPU evidence preview. You can index source paths and source families as a lightly weighted field, provide up to three alternate query strings, limit results from one record, and fold spans sharing at least 80% of the shorter interval. Alternate queries reuse the scoped SQLite index and contribute half the reciprocal-rank weight of the primary query. Tantivy, when enabled, still runs on the primary query. The original content, offsets and citations are preserved.
+
+The optional API fields are `contextual_index`, `query_aliases`, `max_per_record`, and `suppress_overlap`. The retrieval receipt shows the scoped corpus fingerprint, query fingerprint, per-branch candidate counts, suppression counts and compute time.
+
 ### Find a file or symbol
 
 Select **文件名或路径** or **代码符号** in CPU evidence preview. Path lookup accepts a basename, filename, or trailing path and returns an excerpt anchored to the first available chunk in the record. Symbol lookup ranks parser-confirmed definitions ahead of textual mentions. NewEra checks Python, Rust or C++ definitions when the source and excerpt are suitable for the parser. A mention can still be useful when a chunk contains a call or an incomplete definition.
@@ -63,6 +69,14 @@ Set the cutoff and calculate P@K, RR@K, pooled recall, nDCG and Judged@K for bot
 The JSON export contains judgments and metrics. Import it into the same review to resume annotations. The separate TREC qrels and run downloads can be used with [ir-measures](https://ir-measur.es/en/latest/). Pass metrics such as `P@5 RR@5 nDCG(dcg='exp-log2')@5 Judged@5` to reproduce scoring where the selected ir-measures provider supports those configurations.
 
 API clients can call `POST /v1/query/review` with the same two publication references as `/v1/query/compare`. Add `cutoff` (1–25) and `grades` (a mapping from pooled chunk ID to 0, 1 or 2) to score the current pool. The server rechecks access to both publications on every request.
+
+### Compare across questions
+
+Open **跨查询基准评测** and import up to 12 blind-review JSON downloads exported by this version. Add optional group labels in file order, select a common cutoff, and set the required nDCG delta and minimum judgment coverage. NewEra reopens each publication, checks that each pair refers to the same question and that all pairs belong to one current snapshot, and recalculates scores from the grades. It rejects duplicate questions. The results include query-average metrics, group slices, estimated paired 95% percentile-bootstrap intervals, and a coverage-aware threshold verdict.
+
+The API endpoint is `POST /v1/query/benchmark`. Its `cases` carry the two publication references, `grades`, and optional `tag`. The top-level parameters are `cutoff`, `min_delta`, `min_coverage`, and `external_check`. Download the benchmark JSON or TREC files for independent analysis. To cross-check P@K, RR@K and Judged@K within NewEra, install `python -m pip install '.[governance-web,evaluation]'` and enable ir-measures. It reads the exported ranks and grades. NewEra determines the authorized candidate pool, computes the default report and applies the threshold.
+
+See [the retrieval research and acceptance notes](docs/retrieval-research.md) for the comparisons and scope of validation.
 
 ## Optional Tantivy keyword recall
 

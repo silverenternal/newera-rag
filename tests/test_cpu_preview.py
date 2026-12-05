@@ -120,3 +120,31 @@ def test_fuzzy_path_and_symbol_recall_returns_authorized_source_names(tmp_path, 
     symbols = search(tmp_path, database, {**scope, "lookup_mode": "symbol", "query": "normalze_batch"})
     assert symbols["hits"][0]["lookup"]["name"] == "normalize_batch"
     assert all(hit["record_stable_id"] == records[0] for hit in symbols["hits"])
+
+
+def test_context_and_aliases_add_recall_without_changing_the_quoted_excerpt(tmp_path, monkeypatch):
+    from newera.nlp_flow.components.research.training.data.governance.product.search.preview import search
+
+    database, records = populate(tmp_path, monkeypatch, code=True)
+    request = {"dataset_id": "local", "record_ids": records[:1], "query": "normalization"}
+    baseline = search(tmp_path, database, request)
+    assert baseline["hits"] == []
+    contextual = search(tmp_path, database, {**request, "contextual_index": True})
+    assert contextual["hits"] and "normalization" not in contextual["hits"][0]["content"]
+    alias = search(tmp_path, database, {**request, "query_aliases": ["normalize_batch", "normalize_batch"]})
+    assert alias["hits"][0]["branch_ranks"] == {"sqlite_alias_1": 1}
+    assert alias["retrieval_receipt"]["query_count"] == 2
+    assert alias["retrieval_receipt"]["scope_sha256"] == contextual["retrieval_receipt"]["scope_sha256"]
+    assert alias["retrieval_receipt"]["query_sha256"] != baseline["retrieval_receipt"]["query_sha256"]
+    assert alias["retrieval_receipt"]["elapsed_ms"] >= 0
+
+
+def test_cpu_postprocessing_replenishes_top_k_after_overlap_or_record_caps():
+    from newera.nlp_flow.components.research.training.data.governance.product.search.preview_ranking import select
+
+    chunks = {"a": {"record_stable_id": "first", "start_char": 0, "end_char": 100},
+              "b": {"record_stable_id": "first", "start_char": 10, "end_char": 110},
+              "c": {"record_stable_id": "first", "start_char": 200, "end_char": 300},
+              "d": {"record_stable_id": "second", "start_char": 0, "end_char": 100}}
+    assert select(list(chunks), chunks, 2, per_record=None, suppress_overlap=True) == (["a", "c"], {"overlap": 1})
+    assert select(list(chunks), chunks, 2, per_record=1, suppress_overlap=False) == (["a", "d"], {"per_record": 2})

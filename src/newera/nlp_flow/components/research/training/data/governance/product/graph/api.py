@@ -65,12 +65,12 @@ def _private_directory(path: Path) -> Path:
     return root
 
 
-async def _body(request: Request) -> dict[str, Any]:
+async def _body(request: Request, *, max_bytes: int = _BODY_LIMIT) -> dict[str, Any]:
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
         raise ValueError("JSON required")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > _BODY_LIMIT:
+        if len(body) + len(chunk) > max_bytes:
             raise OverflowError("request too large")
         body.extend(chunk)
     value = json.loads(body)
@@ -114,6 +114,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         raise ValueError("invalid HTTP configuration")
     query_lock = Lock()
     cpu_preview_lock = Lock()
+    benchmark_lock = Lock()
     snapshot_lock = Lock()
     check_lock = Lock()
     index_preflight_lock = Lock()
@@ -886,6 +887,40 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
 
         return JSONResponse(await run_in_threadpool(compare_authorized))
 
+    async def benchmark_queries(request: Request) -> Response:
+        from ..search.benchmark import external_check, summarize, validate
+        from ..search.judgments import review
+
+        body = await _body(request, max_bytes=128 * 1024)
+        cases, cutoff, min_delta, min_coverage = validate(body)
+        cross_check = body.get("external_check", False)
+        if cross_check and find_spec("ir_measures") is None:
+            return JSONResponse({"error": "ir_measures_not_installed"}, status_code=422)
+        references = [(_publication_reference(root, case["baseline"], extra=set())[1],
+                       _publication_reference(root, case["candidate"], extra=set())[1]) for case in cases]
+        if any(left == right for left, right in references):
+            raise ValueError("each comparison needs two distinct publications")
+        if not benchmark_lock.acquire(blocking=False):
+            return JSONResponse({"error": "benchmark_busy"}, status_code=409)
+
+        def run() -> dict:
+            results = []
+            for case, (baseline, candidate) in zip(cases, references, strict=True):
+                left = json.loads(service.read_scoped_query_by_publication(baseline, artifact_root=root))
+                right = json.loads(service.read_scoped_query_by_publication(candidate, artifact_root=root))
+                scores = review(left, right, {"grades": case["grades"], "cutoff": cutoff})
+                results.append({**scores, "tag": case.get("tag", "overall"),
+                                "baseline_publication_id": baseline, "candidate_publication_id": candidate})
+            report = summarize(results, cutoff, min_delta, min_coverage)
+            if cross_check:
+                report["external_check"] = external_check(report)
+            return report
+
+        try:
+            return JSONResponse(await run_in_threadpool(run))
+        finally:
+            benchmark_lock.release()
+
     async def dossier(request: Request) -> Response:
         body = await _body(request)
         _, publication_id, output = _publication_reference(root, body, extra={"include_history"})
@@ -1159,6 +1194,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/query/read", read, methods=["POST"]), Route("/v1/query/dossier", dossier, methods=["POST"]),
         Route("/v1/query/compare", compare_queries, methods=["POST"]),
         Route("/v1/query/review", compare_queries, methods=["POST"]),
+        Route("/v1/query/benchmark", benchmark_queries, methods=["POST"]),
         Route("/v1/query/lineage", lineage, methods=["POST"]), Route("/v1/query/evidence", evidence, methods=["POST"]),
         Route("/v1/query/evidence-bundle", evidence_bundle, methods=["POST"]),
         Route("/v1/query/context", context, methods=["POST"]),

@@ -3,50 +3,51 @@
 from __future__ import annotations
 
 import hashlib
-import sqlite3
 from collections import defaultdict
-from contextlib import closing
+from time import monotonic
 from pathlib import Path
 from typing import Any
 
 from ...policy.contract import Purpose, decide_access, local_reviewer_id
 from ...runtime.store import GovernanceStore
 from ..catalog.scoped_snapshot import scoped_catalog
+from . import preview_ranking
 from .symbol import validate_included_record_ids
 
 _MAX_CHUNKS = 2048
 _MAX_BYTES = 8 * 1024 * 1024
 
 
-def _sqlite_rank(store: GovernanceStore, query: str, chunks: list[dict], limit: int) -> list[str]:
-    match = store._fts_query(query)
-    if not match:
-        return []
-    with closing(sqlite3.connect(":memory:")) as index:
-        index.execute("CREATE VIRTUAL TABLE preview USING fts5(chunk_id UNINDEXED, content)")
-        index.executemany("INSERT INTO preview VALUES (?, ?)", ((row["id"], row["content"]) for row in chunks))
-        return [item[0] for item in index.execute(
-            "SELECT chunk_id FROM preview WHERE preview MATCH ? ORDER BY bm25(preview),chunk_id LIMIT ?",
-            (match, limit),
-        )]
-
-
 def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
-    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context"}:
+    start = monotonic()
+    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context",
+                       "contextual_index", "query_aliases", "max_per_record", "suppress_overlap"}:
         raise ValueError("unknown CPU preview field")
     dataset = request.get("dataset_id")
     query, limit = request.get("query"), request.get("limit", 10)
     use_tantivy = request.get("tantivy_recall", False)
     mode, fuzzy = request.get("lookup_mode", "text"), request.get("fuzzy_lookup", False)
     include_context = request.get("include_context", False)
+    contextual = request.get("contextual_index", False)
+    aliases = request.get("query_aliases", [])
+    per_record = request.get("max_per_record")
+    suppress_overlap = request.get("suppress_overlap", False)
+    if (type(contextual) is not bool or type(suppress_overlap) is not bool
+            or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
+            or not isinstance(aliases, list) or len(aliases) > 3
+            or any(not isinstance(alias, str) or not alias.strip() or len(alias) > 128 for alias in aliases)):
+        raise ValueError("invalid preview ranking options")
     record_ids = validate_included_record_ids(request.get("record_ids"))
     if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
             or not isinstance(query, str) or not query.strip() or len(query) > 512
             or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool
             or not isinstance(mode, str) or mode not in {"text", "path", "symbol"} or type(fuzzy) is not bool
-            or type(include_context) is not bool or (mode == "text" and fuzzy) or (mode != "text" and use_tantivy)):
+            or type(include_context) is not bool or (mode == "text" and fuzzy) or (mode != "text" and (use_tantivy or contextual or aliases))):
         raise ValueError("invalid CPU preview scope, query or result limit")
 
+    queries = list(dict.fromkeys(text.strip() for text in [query, *aliases]))
+    depth = min(len(record_ids) * 25, 100) if per_record is not None or suppress_overlap else limit
+    depth = max(depth, limit)
     inventory, _ = scoped_catalog(root, [dataset])
     catalog = inventory["datasets"][0]
     purpose = Purpose.AUDIT_CONTENT_REVIEW
@@ -83,18 +84,18 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
         supplemental = None
         matches: dict[str, dict] = {}
         if mode == "text":
-            ranks = {"sqlite_fts": _sqlite_rank(store, query, chunks, limit)}
+            ranks = preview_ranking.sqlite_ranks(store, queries, chunks, depth, contextual=contextual)
         else:
             from .lookup import files, symbols
 
             lookup = files if mode == "path" else symbols
-            matches = {item["chunk_id"]: item for item in lookup(query.strip(), chunks, fuzzy=fuzzy, limit=limit)}
+            matches = {item["chunk_id"]: item for item in lookup(query.strip(), chunks, fuzzy=fuzzy, limit=depth)}
             ranks = {f"{mode}_lookup": list(matches)}
         if use_tantivy:
             from ..index.tantivy_recall import search as sparse_search
 
             ranks["tantivy_sparse"], supplemental = sparse_search(
-                query, [(row["id"], row["content"]) for row in chunks], limit=limit,
+                query, [(row["id"], row["content"]) for row in chunks], limit=depth,
             )
         by_id = {row["id"]: row for row in chunks}
         branch_ranks: dict[str, dict[str, int]] = {}
@@ -103,8 +104,11 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                 raise PermissionError("preview engine returned invalid chunk identities")
             for rank, key in enumerate(ids, 1):
                 branch_ranks.setdefault(key, {})[branch] = rank
-        scores = {key: sum(1.0 / (60 + rank) for rank in terms.values()) for key, terms in branch_ranks.items()}
-        keys = sorted(scores, key=lambda key: (-scores[key], key))[:limit]
+        scores = {key: sum((0.5 if branch.startswith("sqlite_alias_") else 1.0) / (60 + rank)
+                           for branch, rank in terms.items()) for key, terms in branch_ranks.items()}
+        ordered = sorted(scores, key=lambda key: (-scores[key], key))
+        keys, suppressed = preview_ranking.select(ordered, by_id, limit, per_record=per_record,
+                                                   suppress_overlap=suppress_overlap)
         current_inventory, _ = scoped_catalog(root, [dataset])
         if (current_inventory != inventory or store.generation() != generation
                 or store.connection.execute("PRAGMA data_version").fetchone()[0] != version
@@ -123,6 +127,13 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
         return {"schema": "newera-cpu-evidence-preview-v1", "catalog_generation": generation,
                 "dataset_id": dataset, "selected_records": len(record_ids), "searched_chunks": len(chunks),
                 "supplemental_retrieval": supplemental, "lookup_mode": mode,
+                "retrieval_receipt": {"scope_sha256": preview_ranking.digest(
+                    [inventory["registry_scope_sha256"], generation,
+                     sorted((row["id"], row["content_sha256"]) for row in chunks), sorted(record_ids)]),
+                    "query_sha256": preview_ranking.digest(queries), "contextual_index": contextual,
+                    "query_count": len(queries), "candidate_depth": depth,
+                    "branch_counts": {branch: len(ids) for branch, ids in ranks.items()},
+                    "suppressed": suppressed, "elapsed_ms": round((monotonic() - start) * 1000, 2)},
                 "hits": [{**by_id[key], "branch_ranks": branch_ranks[key],
                           **({"lookup": matches[key]} if key in matches else {}),
                           **({"context": contexts[key]} if key in contexts else {})} for key in keys]}
