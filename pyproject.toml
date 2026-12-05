@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.26", "torch>=2.2", "tree-sitter==0.26.0", "tree-sitter
 
 [project.optional-dependencies]
 tantivy = ["tantivy>=0.27,<0.28"]
+fuzzy = ["rapidfuzz>=3.14,<4"]
 governance-rag = ["transformers>=4.57", "safetensors>=0.5", "cryptography>=41"]
 governance-web = ["starlette==1.2.1", "uvicorn==0.48.0"]
 

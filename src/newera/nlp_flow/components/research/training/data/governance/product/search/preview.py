@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -31,15 +32,19 @@ def _sqlite_rank(store: GovernanceStore, query: str, chunks: list[dict], limit: 
 
 
 def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
-    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall"}:
+    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context"}:
         raise ValueError("unknown CPU preview field")
     dataset = request.get("dataset_id")
     query, limit = request.get("query"), request.get("limit", 10)
     use_tantivy = request.get("tantivy_recall", False)
+    mode, fuzzy = request.get("lookup_mode", "text"), request.get("fuzzy_lookup", False)
+    include_context = request.get("include_context", False)
     record_ids = validate_included_record_ids(request.get("record_ids"))
     if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
             or not isinstance(query, str) or not query.strip() or len(query) > 512
-            or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool):
+            or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool
+            or not isinstance(mode, str) or mode not in {"text", "path", "symbol"} or type(fuzzy) is not bool
+            or type(include_context) is not bool or (mode == "text" and fuzzy) or (mode != "text" and use_tantivy)):
         raise ValueError("invalid CPU preview scope, query or result limit")
 
     inventory, _ = scoped_catalog(root, [dataset])
@@ -75,8 +80,16 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                   if refs else [])
         if any(hashlib.sha256(row["content"].encode()).hexdigest() != row["content_sha256"] for row in chunks):
             raise PermissionError("a stored excerpt failed its content digest check")
-        ranks = {"sqlite_fts": _sqlite_rank(store, query, chunks, limit)}
         supplemental = None
+        matches: dict[str, dict] = {}
+        if mode == "text":
+            ranks = {"sqlite_fts": _sqlite_rank(store, query, chunks, limit)}
+        else:
+            from .lookup import files, symbols
+
+            lookup = files if mode == "path" else symbols
+            matches = {item["chunk_id"]: item for item in lookup(query.strip(), chunks, fuzzy=fuzzy, limit=limit)}
+            ranks = {f"{mode}_lookup": list(matches)}
         if use_tantivy:
             from ..index.tantivy_recall import search as sparse_search
 
@@ -90,14 +103,26 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
                 raise PermissionError("preview engine returned invalid chunk identities")
             for rank, key in enumerate(ids, 1):
                 branch_ranks.setdefault(key, {})[branch] = rank
-        scores = {key: sum(1.0 / (60 + rank) for rank in ranks.values()) for key, ranks in branch_ranks.items()}
+        scores = {key: sum(1.0 / (60 + rank) for rank in terms.values()) for key, terms in branch_ranks.items()}
         keys = sorted(scores, key=lambda key: (-scores[key], key))[:limit]
         current_inventory, _ = scoped_catalog(root, [dataset])
         if (current_inventory != inventory or store.generation() != generation
                 or store.connection.execute("PRAGMA data_version").fetchone()[0] != version
                 or store._authorized_record_ids(decisions, purpose.value) != allowed):
             raise PermissionError("audit scope changed during CPU preview")
+        contexts: dict[str, list[dict]] = {}
+        if include_context:
+            by_record = defaultdict(list)
+            for chunk in sorted(chunks, key=lambda row: (row["start_char"], row["end_char"], row["id"])):
+                by_record[chunk["record_stable_id"]].append(chunk)
+            for key in keys:
+                record = by_record[by_id[key]["record_stable_id"]]
+                offset = next(index for index, part in enumerate(record) if part["id"] == key)
+                context = [part for part in record[max(0, offset - 1):offset + 2] if part["id"] != key]
+                contexts[key] = [part for part in context if len(part["content"].encode()) <= 48 * 1024]
         return {"schema": "newera-cpu-evidence-preview-v1", "catalog_generation": generation,
                 "dataset_id": dataset, "selected_records": len(record_ids), "searched_chunks": len(chunks),
-                "supplemental_retrieval": supplemental,
-                "hits": [{**by_id[key], "branch_ranks": branch_ranks[key]} for key in keys]}
+                "supplemental_retrieval": supplemental, "lookup_mode": mode,
+                "hits": [{**by_id[key], "branch_ranks": branch_ranks[key],
+                          **({"lookup": matches[key]} if key in matches else {}),
+                          **({"context": contexts[key]} if key in contexts else {})} for key in keys]}

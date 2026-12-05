@@ -16,7 +16,7 @@ from newera.nlp_flow.components.research.training.data.governance.provenance.rec
 from newera.nlp_flow.components.research.training.data.governance.runtime.store import GovernanceStore
 
 
-def populate(root, monkeypatch):
+def populate(root, monkeypatch, *, code=False):
     config = root / "project/configs/data"
     config.mkdir(parents=True)
     shutil.copyfile(Path(__file__).resolve().parents[1] / "project/configs/data/governance_access_policy.json",
@@ -33,7 +33,12 @@ def populate(root, monkeypatch):
     (config / "training_data_registry.json").write_text(json.dumps({"datasets": datasets, "routes": {}}))
     with GovernanceStore(database) as store:
         records = []
-        for name, content in (("selected.py", "normalization 梯度裁剪用于稳定训练"), ("outside.py", "outside secret")):
+        samples = (("selected.py", "normalization 梯度裁剪用于稳定训练"), ("outside.py", "outside secret"))
+        if code:
+            samples = (("src/normalization.py", "def normalize_batch(values):\n    return values\n\n"
+                       "# " + "implementation " * 14 + "\n"),
+                       ("other.py", "def example():\n    return normalize_batch([1])\n"))
+        for name, content in samples:
             record = {
                 "dataset_id": "local", "record_id": name, "content": content,
                 "source_url": "https://example.test/" + name, "upstream_revision": "v1",
@@ -87,3 +92,31 @@ def test_optional_tantivy_brings_chinese_partial_words_into_cpu_results(tmp_path
     result = search(tmp_path, database, {**query, "tantivy_recall": True})
     assert result["hits"][0]["branch_ranks"] == {"tantivy_sparse": 1}
     assert result["supplemental_retrieval"]["indexed_chunks"] == 1
+
+
+def test_name_lookup_preserves_ranked_provenance_and_adjacent_context(tmp_path, monkeypatch):
+    from newera.nlp_flow.components.research.training.data.governance.product.search.preview import search
+
+    database, records = populate(tmp_path, monkeypatch, code=True)
+    scope = {"dataset_id": "local", "record_ids": records, "limit": 5}
+    path = search(tmp_path, database, {**scope, "lookup_mode": "path", "query": "normalization"})
+    assert len(path["hits"]) == 1 and path["hits"][0]["lookup"]["kind"] == "path_exact"
+    result = search(tmp_path, database, {**scope, "lookup_mode": "symbol", "query": "normalize_batch",
+                                         "include_context": True})
+    first, second = result["hits"][:2]
+    assert first["lookup"]["kind"] == "definition" and second["lookup"]["kind"] == "mention"
+    assert first["context"] and all(part["record_stable_id"] == records[0] for part in first["context"])
+    assert first["citation"]["chunk_sha256"] == hashlib.sha256(first["content"].encode()).hexdigest()
+
+
+def test_fuzzy_path_and_symbol_recall_returns_authorized_source_names(tmp_path, monkeypatch):
+    pytest.importorskip("rapidfuzz")
+    from newera.nlp_flow.components.research.training.data.governance.product.search.preview import search
+
+    database, records = populate(tmp_path, monkeypatch, code=True)
+    scope = {"dataset_id": "local", "record_ids": records[:1], "fuzzy_lookup": True}
+    files = search(tmp_path, database, {**scope, "lookup_mode": "path", "query": "normalizaton.py"})
+    assert files["hits"][0]["lookup"]["kind"] == "path_similar"
+    symbols = search(tmp_path, database, {**scope, "lookup_mode": "symbol", "query": "normalze_batch"})
+    assert symbols["hits"][0]["lookup"]["name"] == "normalize_batch"
+    assert all(hit["record_stable_id"] == records[0] for hit in symbols["hits"])

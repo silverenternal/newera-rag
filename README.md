@@ -39,7 +39,13 @@ Start `newera-governance-http` with the usual private artifact directory and tok
 
 In **来源发现与导入**, choose **所有已授权记录**, discover and select records, then open **CPU 证据速查**. NewEra runs SQLite FTS over an in-memory index of the selected chunks. Enable optional Tantivy to include Chinese partial words and typo-tolerant matching. Each hit shows its source, character offsets and digest, with a button for copying its source reference. The preview does not create a hybrid publication or change the active snapshot.
 
-API clients can use `POST /v1/query/preview` with `dataset_id`, `record_ids`, `query`, optional `limit`, and optional `tantivy_recall`. Search covers up to 100 explicitly selected audit records, 2,048 chunks, and 8 MiB of text per request. Narrow the selection if the scope exceeds those limits.
+API clients can use `POST /v1/query/preview` with `dataset_id`, `record_ids`, `query`, optional `limit`, and optional `tantivy_recall`. Set `lookup_mode` to `text`, `path`, or `symbol`. Path and symbol searches accept `fuzzy_lookup: true` when RapidFuzz is installed. Set `include_context: true` to include adjacent chunks from the same record. Search covers up to 100 explicitly selected audit records, 2,048 chunks, and 8 MiB of text per request. Narrow the selection if the scope exceeds those limits.
+
+### Find a file or symbol
+
+Select **文件名或路径** or **代码符号** in CPU evidence preview. Path lookup accepts a basename, filename, or trailing path and returns an excerpt anchored to the first available chunk in the record. Symbol lookup ranks parser-confirmed definitions ahead of textual mentions. NewEra checks Python, Rust or C++ definitions when the source and excerpt are suitable for the parser. A mention can still be useful when a chunk contains a call or an incomplete definition.
+
+Install `python -m pip install '.[governance-web,tantivy,fuzzy]'` and restart the server to enable optional **RapidFuzz** name matching. This matches candidate names from the selected, authorized records. The displayed percentage measures string similarity. Select **附上同一记录的相邻片段** for one neighboring chunk on either side when available, with each excerpt's original offsets.
 
 ## Batch searches and ranking comparison
 

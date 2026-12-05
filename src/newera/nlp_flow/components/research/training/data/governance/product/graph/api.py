@@ -845,6 +845,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         body = await _body(request)
         if body.get("tantivy_recall") is True and find_spec("tantivy") is None:
             return JSONResponse({"error": "tantivy_not_installed"}, status_code=422)
+        if body.get("fuzzy_lookup") is True and find_spec("rapidfuzz") is None:
+            return JSONResponse({"error": "rapidfuzz_not_installed"}, status_code=422)
         if not cpu_preview_lock.acquire(blocking=False):
             return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
         try:
