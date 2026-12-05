@@ -1,0 +1,103 @@
+"""CPU evidence preview over an explicitly selected live audit scope."""
+
+from __future__ import annotations
+
+import hashlib
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+from ...policy.contract import Purpose, decide_access, local_reviewer_id
+from ...runtime.store import GovernanceStore
+from ..catalog.scoped_snapshot import scoped_catalog
+from .symbol import validate_included_record_ids
+
+_MAX_CHUNKS = 2048
+_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _sqlite_rank(store: GovernanceStore, query: str, chunks: list[dict], limit: int) -> list[str]:
+    match = store._fts_query(query)
+    if not match:
+        return []
+    with closing(sqlite3.connect(":memory:")) as index:
+        index.execute("CREATE VIRTUAL TABLE preview USING fts5(chunk_id UNINDEXED, content)")
+        index.executemany("INSERT INTO preview VALUES (?, ?)", ((row["id"], row["content"]) for row in chunks))
+        return [item[0] for item in index.execute(
+            "SELECT chunk_id FROM preview WHERE preview MATCH ? ORDER BY bm25(preview),chunk_id LIMIT ?",
+            (match, limit),
+        )]
+
+
+def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
+    if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall"}:
+        raise ValueError("unknown CPU preview field")
+    dataset = request.get("dataset_id")
+    query, limit = request.get("query"), request.get("limit", 10)
+    use_tantivy = request.get("tantivy_recall", False)
+    record_ids = validate_included_record_ids(request.get("record_ids"))
+    if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
+            or not isinstance(query, str) or not query.strip() or len(query) > 512
+            or type(limit) is not int or not 1 <= limit <= 25 or type(use_tantivy) is not bool):
+        raise ValueError("invalid CPU preview scope, query or result limit")
+
+    inventory, _ = scoped_catalog(root, [dataset])
+    catalog = inventory["datasets"][0]
+    purpose = Purpose.AUDIT_CONTENT_REVIEW
+    with GovernanceStore(database, read_only=True) as store:
+        version = store.connection.execute("PRAGMA data_version").fetchone()[0]
+        generation = store.generation()
+        records = store.searchable_records({dataset}, record_ids=record_ids)
+        if {record["id"] for record in records} != set(record_ids):
+            raise PermissionError("a selected record is outside the current audit catalog")
+        grant = catalog.get("local_review_grant")
+        if grant and any(record.get("source_grant_sha256") != grant["sha256"] for record in records):
+            raise PermissionError("record source grant differs from its dataset grant")
+        decisions = [decide_access({**record, "content_access": catalog["content_access"],
+                                    "dataset_access_valid_until": catalog["access_valid_until"]},
+                                   {}, purpose, split="train", reviewer_id=local_reviewer_id())
+                     for record in records]
+        allowed = store._authorized_record_ids(decisions, purpose.value)
+        if set(allowed) != set(record_ids):
+            raise PermissionError("all selected records must be currently authorized for audit")
+        store._set_authorized_scope(allowed)
+        refs = store.connection.execute(
+            "SELECT c.id,length(CAST(c.content AS BLOB)) AS bytes FROM chunks c "
+            "JOIN governance_authorized_scope s ON s.record_id=c.record_stable_id "
+            "AND s.dataset_id=c.dataset_id AND s.split=c.split "
+            "WHERE c.revoked=0 ORDER BY c.id LIMIT ?", (_MAX_CHUNKS + 1,),
+        ).fetchall()
+        if len(refs) > _MAX_CHUNKS or sum(row["bytes"] for row in refs) > _MAX_BYTES:
+            raise ValueError("preview scope exceeds 2048 chunks or 8 MiB; select fewer records")
+        chunks = (store.read_authorized_chunk_batch([row["id"] for row in refs], decisions=decisions,
+                                                    purpose=purpose, include_citation=True, limit=_MAX_CHUNKS)
+                  if refs else [])
+        if any(hashlib.sha256(row["content"].encode()).hexdigest() != row["content_sha256"] for row in chunks):
+            raise PermissionError("a stored excerpt failed its content digest check")
+        ranks = {"sqlite_fts": _sqlite_rank(store, query, chunks, limit)}
+        supplemental = None
+        if use_tantivy:
+            from ..index.tantivy_recall import search as sparse_search
+
+            ranks["tantivy_sparse"], supplemental = sparse_search(
+                query, [(row["id"], row["content"]) for row in chunks], limit=limit,
+            )
+        by_id = {row["id"]: row for row in chunks}
+        branch_ranks: dict[str, dict[str, int]] = {}
+        for branch, ids in ranks.items():
+            if len(set(ids)) != len(ids) or any(key not in by_id for key in ids):
+                raise PermissionError("preview engine returned invalid chunk identities")
+            for rank, key in enumerate(ids, 1):
+                branch_ranks.setdefault(key, {})[branch] = rank
+        scores = {key: sum(1.0 / (60 + rank) for rank in ranks.values()) for key, ranks in branch_ranks.items()}
+        keys = sorted(scores, key=lambda key: (-scores[key], key))[:limit]
+        current_inventory, _ = scoped_catalog(root, [dataset])
+        if (current_inventory != inventory or store.generation() != generation
+                or store.connection.execute("PRAGMA data_version").fetchone()[0] != version
+                or store._authorized_record_ids(decisions, purpose.value) != allowed):
+            raise PermissionError("audit scope changed during CPU preview")
+        return {"schema": "newera-cpu-evidence-preview-v1", "catalog_generation": generation,
+                "dataset_id": dataset, "selected_records": len(record_ids), "searched_chunks": len(chunks),
+                "supplemental_retrieval": supplemental,
+                "hits": [{**by_id[key], "branch_ranks": branch_ranks[key]} for key in keys]}

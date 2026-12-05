@@ -97,21 +97,23 @@ def _candidate_reference(root: Path, body: dict[str, Any]) -> tuple[str, str, Pa
     return candidate_id, receipt_id, root / f"{candidate_id}.candidates.json"
 
 
-def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_gpu_name: str,
+def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, expected_gpu_name: str,
                budget_seconds: float = 90, catalog_database: Path | None = None) -> Starlette:
     """Bind a fixed local snapshot and private artifact directory to the API."""
     root = _private_directory(Path(artifact_dir))
-    snapshot = Path(snapshot_path).resolve(strict=True)
+    snapshot = Path(snapshot_path).resolve(strict=True) if snapshot_path is not None else None
     if catalog_database is None:
         from ...runtime.context import current_runtime_context
         catalog_database = current_runtime_context().data_root / "training_data_catalog/governance.sqlite"
     catalog = Path(catalog_database).resolve(strict=False)
-    if (not snapshot.is_file() or not isinstance(token, str) or not _TOKEN.fullmatch(token)
-            or not isinstance(expected_gpu_name, str) or not expected_gpu_name
+    if ((snapshot is not None and (not snapshot.is_file() or not expected_gpu_name))
+            or not isinstance(token, str) or not _TOKEN.fullmatch(token)
+            or not isinstance(expected_gpu_name, str)
             or isinstance(budget_seconds, bool) or not isinstance(budget_seconds, (int, float))
             or not 0 < budget_seconds <= 600):
         raise ValueError("invalid HTTP configuration")
     query_lock = Lock()
+    cpu_preview_lock = Lock()
     snapshot_lock = Lock()
     check_lock = Lock()
     index_preflight_lock = Lock()
@@ -734,6 +736,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
                                                     before=body.get("before"), limit=body.get("limit", 16)))
 
     async def submit(request: Request) -> Response:
+        if snapshot is None:
+            return JSONResponse({"error": "hybrid_snapshot_not_configured"}, status_code=422)
         body = await _body(request)
         request_id, query, selected_run = body.get("request_id"), body.get("request"), body.get("snapshot_run_id")
         if (set(body) not in ({"request_id", "request"}, {"request_id", "request", "snapshot_run_id"})
@@ -799,6 +803,8 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
             query_lock.release()
 
     async def resume_query(request: Request) -> Response:
+        if snapshot is None:
+            return JSONResponse({"error": "hybrid_snapshot_not_configured"}, status_code=422)
         body = await _body(request)
         request_id = body.get("request_id")
         if set(body) != {"request_id"} or not isinstance(request_id, str) or not _ID.fullmatch(request_id):
@@ -831,6 +837,21 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
             if lock_fd is not None:
                 os.close(lock_fd)
             query_lock.release()
+
+    async def preview_evidence(request: Request) -> Response:
+        from ...runtime.context import current_runtime_context
+        from ..search.preview import search
+
+        body = await _body(request)
+        if body.get("tantivy_recall") is True and find_spec("tantivy") is None:
+            return JSONResponse({"error": "tantivy_not_installed"}, status_code=422)
+        if not cpu_preview_lock.acquire(blocking=False):
+            return JSONResponse({"error": "cpu_preview_busy"}, status_code=409)
+        try:
+            workspace = current_runtime_context().require_project_root()
+            return JSONResponse(await run_in_threadpool(search, workspace, catalog, body))
+        finally:
+            cpu_preview_lock.release()
 
     async def read(request: Request) -> Response:
         body = await _body(request)
@@ -1124,6 +1145,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
         Route("/v1/index/publication/jobs", index_publication_jobs, methods=["POST"]),
         Route("/v1/index/publication/{run_id}/scope", index_publication_scope, methods=["GET"]),
         Route("/v1/index/publication/{run_id}", index_publication_status, methods=["GET"]),
+        Route("/v1/query/preview", preview_evidence, methods=["POST"]),
         Route("/v1/query", submit, methods=["POST"]), Route("/v1/query/resume", resume_query, methods=["POST"]),
         Route("/v1/query/jobs", query_jobs, methods=["POST"]),
         Route("/v1/query/status/{request_id}", status, methods=["GET"]),
@@ -1192,14 +1214,16 @@ def main() -> None:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-dir", type=Path, required=True)
-    parser.add_argument("--snapshot", type=Path, required=True)
+    parser.add_argument("--snapshot", type=Path, help="published hybrid snapshot (optional for CPU evidence preview)")
     parser.add_argument("--token-file", type=Path, required=True)
-    parser.add_argument("--expected-gpu-name", required=True)
+    parser.add_argument("--expected-gpu-name", default="")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--budget-seconds", type=float, default=90)
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error("port must be between 1 and 65535")
+    if args.snapshot is not None and not args.expected_gpu_name:
+        parser.error("--expected-gpu-name is required when --snapshot is supplied")
     app = create_app(artifact_dir=args.artifact_dir, snapshot_path=args.snapshot,
                      token=_private_token(args.token_file), expected_gpu_name=args.expected_gpu_name,
                      budget_seconds=args.budget_seconds)

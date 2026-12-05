@@ -33,6 +33,14 @@ newera-governance-http --workspace "$PWD" \
 
 In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON file containing `endpoint` (for example `http://127.0.0.1:8765`), `token_file`, and `expected_snapshot_id`. **Test NewEra connection** checks the same authorized query and publication-read path used for repairs.
 
+## CPU evidence preview
+
+Start `newera-governance-http` with the usual private artifact directory and token file. Omit both `--snapshot` and `--expected-gpu-name` when you only need CPU lookups. This workflow uses your populated, authorized catalog and its ingested text chunks. It does not require a dense index, model weights, or a GPU.
+
+In **来源发现与导入**, choose **所有已授权记录**, discover and select records, then open **CPU 证据速查**. NewEra runs SQLite FTS over an in-memory index of the selected chunks. Enable optional Tantivy to include Chinese partial words and typo-tolerant matching. Each hit shows its source, character offsets and digest, with a button for copying its source reference. The preview does not create a hybrid publication or change the active snapshot.
+
+API clients can use `POST /v1/query/preview` with `dataset_id`, `record_ids`, `query`, optional `limit`, and optional `tantivy_recall`. Search covers up to 100 explicitly selected audit records, 2,048 chunks, and 8 MiB of text per request. Narrow the selection if the scope exceeds those limits.
+
 ## Batch searches and ranking comparison
 
 - **批量检索** runs up to six distinct questions, one per line, using the current source filters and retrieval options. Each successful query produces a separate publication that you can open and inspect. If a query fails, the remaining rows stay visible as unsubmitted and the failed request ID is shown when available.
