@@ -1,0 +1,2 @@
+recursive-include project/configs *.json
+recursive-include project/scripts *.py

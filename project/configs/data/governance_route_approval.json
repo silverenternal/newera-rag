@@ -1,0 +1,28 @@
+{
+  "schema_version": "newera-route-approval-policy-v1",
+  "status": "trusted_key_not_configured",
+  "signature_algorithm": "Ed25519",
+  "trusted_public_key_path": ".data/training_data_catalog/approvals/route_owner_ed25519.pub",
+  "trusted_public_key_sha256": null,
+  "trusted_key_history": [],
+  "approval_validity_days_max": 90,
+  "required_signed_fields": [
+    "decision",
+    "dataset_id",
+    "route",
+    "manifest_sha256",
+    "source_contract_sha256",
+    "review_package_sha256",
+    "reviewer_id",
+    "approved_at_utc",
+    "valid_until_utc",
+    "scope"
+  ],
+  "scope_invariants": {
+    "source_payload_redistribution": false,
+    "external_checkpoint_or_model_release": false,
+    "training_run_authorized": false,
+    "hardware_authorized": false
+  },
+  "evidence_boundary": "Approval signatures establish only the exact local route decision and evidence binding; they do not authorize optimizer updates, hardware use, redistribution, or model release. The trusted public-key hash must be configured independently of the signed approval document."
+}

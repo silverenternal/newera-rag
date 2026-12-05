@@ -1,0 +1,6 @@
+{
+  "version": "training-data-registry-v1",
+  "status": "active",
+  "objective": "Empty deny-by-default install template. Add only independently reviewed datasets and evidence.",
+  "datasets": []
+}

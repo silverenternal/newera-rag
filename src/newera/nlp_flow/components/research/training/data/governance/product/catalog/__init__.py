@@ -1,0 +1,1 @@
+"""Product catalog inventory interfaces."""

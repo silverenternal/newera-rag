@@ -1,0 +1,33 @@
+{
+  "schema_version": "newera-data-access-policy-v1",
+  "default_decision": "deny",
+  "purposes": {
+    "metadata_discovery": {
+      "content_access": false,
+      "allowed_states": ["candidate", "approved", "evaluation_only", "excluded"],
+      "description": "Catalog metadata only; never returns corpus content."
+    },
+    "audit_content_review": {
+      "content_access": true,
+      "requires_reviewer_identity": true,
+      "requires_dataset_content_access": "local_review_only or training_permitted",
+      "split_policy": "Any split can be inspected only for the documented audit purpose; test content is not training input."
+    },
+    "training_selection": {"route": "caller_selected_qualified_training_route", "split": "train", "requires_intended_use": true},
+    "causal_pretraining": {"route": "causal_pretraining", "split": "train", "requires_row_allowed_uses": true},
+    "tokenizer_fitting": {"route": "tokenizer_fitting", "split": "train", "requires_row_allowed_uses": true},
+    "instruction_sft": {"route": "instruction_sft", "split": "train", "requires_row_allowed_uses": true},
+    "defensive_security_sft": {"route": "defensive_security_sft", "split": "train", "requires_row_allowed_uses": true},
+    "structured_generation_training": {"route": "structured_generation_training", "split": "train", "requires_row_allowed_uses": true},
+    "validation_selection": {"route": "caller_selected_qualified_route", "split": "validation", "gradient_updates": false},
+    "final_evaluation": {"route": "evaluation_only", "split": "evaluation_only or test_final_only", "selection": false},
+    "model_release": {"decision": "deny", "requires_separate_release_review": true}
+  },
+  "rules": [
+    "Unknown, missing, expired, conflicting, or unsupported use declarations deny access.",
+    "Dataset-card terms and a route decision do not replace row-level use and license evidence.",
+    "Retrieval permission never implies training permission.",
+    "Route readiness is necessary but is not sufficient without an explicit row-level allowed_uses value.",
+    "The policy evaluator is advisory enforcement for supported local APIs; filesystem access remains controlled by OS permissions."
+  ]
+}

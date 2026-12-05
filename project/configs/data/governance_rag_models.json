@@ -1,0 +1,32 @@
+{
+  "schema_version": "newera-governance-rag-models-v1",
+  "embedding": {
+    "repo_id": "intfloat/multilingual-e5-small",
+    "revision": "614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    "license": "MIT",
+    "local_path": ".data/training_data_catalog/models/multilingual-e5-small-614241f622f53c4eeff9890bdc4f31cfecc418b3",
+    "weight_sha256": "1a55775f53449dac10a2bcbc312469fac40b96d53198c407081a831f81c98477",
+    "dimensions": 384,
+    "pooling": "attention-mask mean pooling per window; mean normalized window vectors followed by L2 normalization",
+    "query_prefix": "query: ",
+    "passage_prefix": "passage: ",
+    "max_tokens": 512,
+    "query_and_passage_windowing": {
+      "revision": "query-passage-window-mean-512-overlap-128-max64-v2",
+      "prefix_tokenization": "tokenize the prefixed input as one sequence; repeat its canonical prefix IDs on later windows",
+      "max_sequence_tokens": 512,
+      "overlap_tokens": 128,
+      "maximum_windows_per_input": 64,
+      "truncation": false
+    }
+  },
+  "generation": {
+    "repo_id": "Qwen/Qwen2.5-0.5B-Instruct",
+    "revision": "7ae557604adf67be50417f59c2c2f167def9a775",
+    "license": "Apache-2.0",
+    "local_path": ".data/training_data_catalog/models/qwen2.5-0.5b-instruct-7ae557604adf67be50417f59c2c2f167def9a775",
+    "weight_sha256": "fdf756fa7fcbe7404d5c60e26bff1a0c8b8aa1f72ced49e7dd0210fe288fb7fe",
+    "trust_remote_code": false,
+    "remote_calls": false
+  }
+}

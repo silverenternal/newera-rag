@@ -1,0 +1,50 @@
+{
+  "version": "nlp-the-stack-smol-source-v1",
+  "status": "pinned_target_languages_filtered_and_repository_split",
+  "dataset": "bigcode/the-stack-smol",
+  "revision": "4a6938ce94446f324c6629e7de00ac591710044b",
+  "source_url": "https://huggingface.co/datasets/bigcode/the-stack-smol",
+  "dataset_card": "https://huggingface.co/datasets/bigcode/the-stack-smol",
+  "access_terms_url": "https://huggingface.co/datasets/bigcode/the-stack-smol#terms-of-use-for-the-stack",
+  "retrieved_at": "2026-11-07",
+  "access": "gated; local account accepted the terms, which share account username and email with dataset maintainers",
+  "license_policy": {
+    "license_source": "Each row's licenses field names the original repository license or licenses.",
+    "allowed_row_licenses": [
+      "Apache-2.0",
+      "MIT",
+      "BSD-2-Clause",
+      "BSD-3-Clause",
+      "CC0-1.0",
+      "Unlicense"
+    ],
+    "filter_rule": "Keep a row only when its non-empty license list contains exclusively allowed identifiers.",
+    "dataset_terms_are_not_a_replacement_for_original_repository_licenses": true
+  },
+  "languages": {
+    "python": ".data/nlp/the_stack_smol_v1/raw/data/python/data.json",
+    "rust": ".data/nlp/the_stack_smol_v1/raw/data/rust/data.json",
+    "cpp": ".data/nlp/the_stack_smol_v1/raw/data/c++/data.json"
+  },
+  "local_manifest": ".data/nlp/the_stack_smol_v1/manifest.json",
+  "materialized_counts": {
+    "retained_total": 27551,
+    "retained_by_language": {
+      "python": 9718,
+      "rust": 8436,
+      "cpp": 9397
+    },
+    "filtered_license_ineligible": 2445,
+    "filtered_secret_patterns": 4,
+    "splits": {
+      "train": 24842,
+      "validation": 1305,
+      "test": 1404
+    }
+  },
+  "materialization_script": "project/scripts/data/corpus/materialize_nlp_stack_smol.py",
+  "split_policy": "Stable hash of repository_name; 90% train, 5% validation, 5% test; repositories stay in one split.",
+  "provenance_limit": "The dataset rows provide repository and path but not each file's original Git commit.",
+  "intended_use": "License-filtered source-code pretraining for Python, Rust, and C++.",
+  "evidence_boundary": "Filtered source acquisition and repository-level splits only; tokenizer-native token counts, near-dedup, PII and contamination review, and training remain separate."
+}

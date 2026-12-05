@@ -1,0 +1,9 @@
+{
+  "schema_version": "newera-preprocessing-v1",
+  "unicode_normalization": "NFC",
+  "line_endings": "preserve",
+  "whitespace_policy": "preserve",
+  "special_token_policy": "tokenizer_defined_only",
+  "source_payload_copy": "disabled",
+  "purpose": "local governed causal pretraining only"
+}

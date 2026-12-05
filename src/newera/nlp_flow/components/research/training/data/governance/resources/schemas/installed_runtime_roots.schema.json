@@ -1,0 +1,23 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://newera.invalid/schemas/installed-runtime-roots-v1.json",
+  "title": "NewEra installed governance runtime roots",
+  "type": "object",
+  "required": [
+    "NEWERA_RUNTIME_RESOURCE_ROOT",
+    "NEWERA_RUNTIME_DATA_ROOT",
+    "NEWERA_RUNTIME_REGISTRY_PATH",
+    "NEWERA_RUNTIME_ACCESS_POLICY_PATH"
+  ],
+  "properties": {
+    "NEWERA_RUNTIME_RESOURCE_ROOT": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_DATA_ROOT": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_MODEL_CACHE_ROOT": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_ARTIFACT_ROOT": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_REGISTRY_PATH": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_ACCESS_POLICY_PATH": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_IMPLEMENTATION_MANIFEST": {"type": "string", "pattern": "^/"},
+    "NEWERA_RUNTIME_IMPLEMENTATION_SHA256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+  },
+  "additionalProperties": false
+}

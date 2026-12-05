@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "newera-rag"
+version = "0.1.0"
+description = "Local retrieval with scoped snapshots and verifiable source evidence"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["numpy>=1.26", "torch>=2.2", "tree-sitter==0.26.0", "tree-sitter-python==0.25.0", "tree-sitter-rust==0.24.2", "tree-sitter-cpp==0.23.4"]
+
+[project.optional-dependencies]
+governance-rag = ["transformers>=4.57", "safetensors>=0.5", "cryptography>=41"]
+governance-web = ["starlette==1.2.1", "uvicorn==0.48.0"]
+
+[project.scripts]
+newera-governance = "newera_governance_bootstrap:main"
+newera-governance-http = "newera_governance_bootstrap:http_main"
+
+[tool.setuptools]
+py-modules = ["newera_governance_bootstrap"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["newera*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+newera = ["nlp_flow/components/research/training/data/governance/resources/**/*.json",
+          "nlp_flow/components/research/training/data/governance/resources/**/*.py",
+          "nlp_flow/components/research/training/data/governance/resources/*.md"]

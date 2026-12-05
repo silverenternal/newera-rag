@@ -1,0 +1,7 @@
+{
+  "schema_version": "newera-governance-operations-policy-v1",
+  "review_sla_hours": 168,
+  "access_event_window_days": 30,
+  "denial_trend_bucket": "UTC day",
+  "metric_boundary": "Operational queue and access-event indicators only; they do not change route qualification or grant authority."
+}
