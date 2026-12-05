@@ -33,6 +33,14 @@ newera-governance-http --workspace "$PWD" \
 
 In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON file containing `endpoint` (for example `http://127.0.0.1:8765`), `token_file`, and `expected_snapshot_id`. **Test NewEra connection** checks the same authorized query and publication-read path used for repairs.
 
+## Optional Tantivy keyword recall
+
+Install with `python -m pip install '.[governance-rag,governance-web,tantivy]'` and restart the service. Select **加强关键词召回（Tantivy）** on the query page, or include `"tantivy_recall": true` inside the `request` object sent to `POST /v1/query`.
+
+NewEra still runs its native SQLite, vector and symbol retrieval. Tantivy adds a local sparse branch for Chinese bigrams, normalized keywords, and one-edit English typos. It builds a temporary in-memory index from chunks that passed NewEra's snapshot authorization and the request's source filters. NewEra fuses its candidate IDs with the native branches, verifies citations, and publishes the result. Returned chunks show `branch_ranks.tantivy_sparse` when the branch contributed. The effective query receipt records the engine version, analyzer, and candidate counts.
+
+The option is off by default. It adds per-query indexing work and still uses the configured dense runtime. A request that enables the option on a server without the dependency returns `422 tantivy_not_installed` before a job is created.
+
 A wheel installation can instead use installed-runtime mode. Set `NEWERA_RUNTIME_RESOURCE_ROOT` to the wheel's site-packages directory, `NEWERA_RUNTIME_DATA_ROOT` to a private writable directory, and `NEWERA_RUNTIME_REGISTRY_PATH` and `NEWERA_RUNTIME_ACCESS_POLICY_PATH` to your active JSON files. The distribution bundles templates under `newera/nlp_flow/components/research/training/data/governance/resources/templates`.
 
 No code license has been declared for this extracted repository.

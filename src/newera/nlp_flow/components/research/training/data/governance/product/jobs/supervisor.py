@@ -315,10 +315,12 @@ def _validate_neural_command(command: list[str], root: Path, outputs: list[str])
                     or command[10] != hashlib.sha256(request_bytes).hexdigest() + ":" + hashlib.sha256(snapshot_bytes).hexdigest())):
                 raise PermissionError("resumed query inputs differ from the recorded intent")
             requested = json.loads(request_bytes)
-            if (not isinstance(requested, dict) or set(requested) - {"query", "limit", "source_path", "source_family", "include_graph", "domain_query_view", "exclude_record_ids", "exclude_source_ids", "max_chunks_per_record", "include_record_ids", "expected_snapshot_id", "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint"}
+            if (not isinstance(requested, dict) or set(requested) - {"query", "limit", "source_path", "source_family", "include_graph", "domain_query_view", "exclude_record_ids", "exclude_source_ids", "max_chunks_per_record", "include_record_ids", "expected_snapshot_id", "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint", "tantivy_recall"}
                     or not isinstance(requested.get("query"), str) or not requested["query"].strip()
                     or len(requested["query"]) > 32768):
                 raise ValueError("scoped query request is invalid")
+            if "tantivy_recall" in requested and type(requested["tantivy_recall"]) is not bool:
+                raise ValueError("tantivy_recall must be boolean")
             if "include_graph" in requested and not isinstance(requested["include_graph"], bool):
                 raise ValueError("include_graph must be boolean")
             if "expected_snapshot_id" in requested and (not isinstance(requested["expected_snapshot_id"], str)

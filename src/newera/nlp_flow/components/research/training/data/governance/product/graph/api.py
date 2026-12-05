@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hmac
+from importlib.util import find_spec
 import ipaddress
 import json
 import os
@@ -36,7 +37,7 @@ _TOKEN = re.compile(r"[0-9a-f]{64}\Z")
 _BODY_LIMIT = 16 * 1024
 _REQUEST_FIELDS = {"query", "limit", "source_path", "source_family", "include_graph", "domain_query_view", "exclude_record_ids",
                    "exclude_source_ids", "max_chunks_per_record", "include_record_ids", "expected_snapshot_id",
-                   "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint"}
+                   "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint", "tantivy_recall"}
 
 
 def _private_token(path: Path) -> str:
@@ -740,8 +741,11 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path, token: str, expected_
                 or ("snapshot_run_id" in body and selected_run is None)
                 or not isinstance(request_id, str) or not _ID.fullmatch(request_id)
                 or not isinstance(query, dict) or set(query) - _REQUEST_FIELDS
+                or type(query.get("tantivy_recall", False)) is not bool
                 or not isinstance(query.get("query"), str) or not query["query"].strip()):
             raise ValueError("invalid query request")
+        if query.get("tantivy_recall") and find_spec("tantivy") is None:
+            return JSONResponse({"error": "tantivy_not_installed"}, status_code=422)
         if not query_lock.acquire(blocking=False):
             return JSONResponse({"error": "query_busy"}, status_code=409)
         lock_fd = None

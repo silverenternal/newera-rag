@@ -927,6 +927,8 @@ def search_scoped_hybrid_generations(
     prefer_definition_headers: bool = False, prefer_lexical_dense_consensus: bool = False,
     retrieval_alias: str | None = None,
     unique_alias_lexical: bool = False, han_path_hint: bool = False, _alias_first_only: bool = False,
+    tantivy_recall: bool = False,
+    _tantivy_receipt: dict[str, Any] | None = None,
     _dense_candidate_trace: list[dict[str, Any]] | None = None,
     _candidate_trace_summary: dict[str, Any] | None = None,
     _generation_fts_candidate_trace: list[dict[str, Any]] | None = None,
@@ -954,7 +956,7 @@ def search_scoped_hybrid_generations(
     if (not isinstance(snapshot, dict) or snapshot.get("schema") != "newera-scoped-audit-snapshot-v1"
             or not isinstance(query, str) or not query.strip() or len(query) > 32768
             or not isinstance(embedder, LocalE5Embedder) or not isinstance(reserve_lexical, bool)
-            or not isinstance(domain_query_view, bool)
+            or not isinstance(domain_query_view, bool) or type(tantivy_recall) is not bool
             or (retrieval_alias is not None and (not isinstance(retrieval_alias, str) or not retrieval_alias.strip()
                 or len(retrieval_alias) > 512 or retrieval_alias == query or domain_query_view))
             or not isinstance(unique_alias_lexical, bool) or (unique_alias_lexical and retrieval_alias is None)
@@ -1229,8 +1231,22 @@ def search_scoped_hybrid_generations(
         definition_hits = definition_candidates(query, target_symbol, scoped_hits)
         for rank, hit in enumerate(definition_hits, 1):
             candidates[hit["id"]]["branch_ranks"]["symbol_definition"] = rank
+    supplemental_positions = []
+    if tantivy_recall:
+        from .tantivy_recall import search, with_sparse_branch
+
+        chunk_ids, receipt = search(query, [(row["id"], row["content"]) for _, row in eligible_rows],
+                                    limit=dense_candidates)
+        index_by_id = {row["id"]: position for position, (_, row) in enumerate(eligible_rows)}
+        if len(set(chunk_ids)) != len(chunk_ids) or any(chunk not in index_by_id for chunk in chunk_ids):
+            raise PermissionError("supplemental retrieval returned invalid chunk identities")
+        supplemental_positions = [index_by_id[chunk] for chunk in chunk_ids]
+        if _tantivy_receipt is not None:
+            _tantivy_receipt.update(receipt)
+        retrieval_policy = with_sparse_branch(retrieval_policy)
     for branch, ranked_positions, branch_scores in (("dense_global", positions, scores),
-                                                     ("dense_alias", alias_positions, alias_scores)):
+                                                     ("dense_alias", alias_positions, alias_scores),
+                                                     ("tantivy_sparse", supplemental_positions, None)):
         for rank, position in enumerate(ranked_positions, 1):
             record_id, row = eligible_rows[position]
             item = {"id": row["id"], "record_stable_id": record_id, "dataset_id": metadata[record_id][0]["dataset_id"],
@@ -1241,9 +1257,10 @@ def search_scoped_hybrid_generations(
             if any(current.get(key) != item[key] for key in ("record_stable_id", "content_sha256", "content", "start_char", "end_char")):
                 raise PermissionError("scoped hybrid branches disagree on evidence")
             current["branch_ranks"][branch] = rank
-            score = branch_scores[position]
-            current["dense_score" if branch == "dense_global" else "dense_alias_score"] = float(
-                score.item() if torch.is_tensor(score) else score)
+            if branch_scores is not None:
+                score = branch_scores[position]
+                current["dense_score" if branch == "dense_global" else "dense_alias_score"] = float(
+                    score.item() if torch.is_tensor(score) else score)
     latest_scope = store._authorized_record_ids(decisions, Purpose.AUDIT_CONTENT_REVIEW.value)
     for record_id in ids:
         current = conn.execute("SELECT l.generation_id,d.generation_id FROM product_lexical_active l "
@@ -2365,7 +2382,7 @@ def query_published_scope(snapshot_path: Path, request_path: Path, *, input_dige
                 or input_digests != hashlib.sha256(request_bytes).hexdigest() + ":" + hashlib.sha256(snapshot_bytes).hexdigest()):
             raise PermissionError("query or snapshot bytes changed after intent verification")
     snapshot, request = json.loads(snapshot_bytes), json.loads(request_bytes)
-    if (not isinstance(snapshot, dict) or not isinstance(request, dict) or set(request) - {"query", "limit", "source_path", "source_family", "include_graph", "domain_query_view", "exclude_record_ids", "exclude_source_ids", "max_chunks_per_record", "include_record_ids", "expected_snapshot_id", "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint"}
+    if (not isinstance(snapshot, dict) or not isinstance(request, dict) or set(request) - {"query", "limit", "source_path", "source_family", "include_graph", "domain_query_view", "exclude_record_ids", "exclude_source_ids", "max_chunks_per_record", "include_record_ids", "expected_snapshot_id", "prefer_definition_headers", "prefer_lexical_dense_consensus", "retrieval_alias", "unique_alias_lexical", "han_path_hint", "tantivy_recall"}
             or not isinstance(request.get("query"), str) or not request["query"].strip()):
         raise ValueError("request requires a query and optional limit")
     if "expected_snapshot_id" in request and (not isinstance(request["expected_snapshot_id"], str)
@@ -2375,6 +2392,10 @@ def query_published_scope(snapshot_path: Path, request_path: Path, *, input_dige
     from ..search.symbol import (validate_excluded_record_ids, validate_excluded_source_ids,
                                  validate_included_record_ids, validate_source_family, validate_source_path)
 
+    tantivy_recall = request.get("tantivy_recall", False)
+    if type(tantivy_recall) is not bool:
+        raise ValueError("tantivy_recall must be boolean")
+    tantivy_receipt: dict[str, Any] = {}
     include_graph = request.get("include_graph", False)
     if not isinstance(include_graph, bool):
         raise ValueError("include_graph must be boolean")
@@ -2437,7 +2458,8 @@ def query_published_scope(snapshot_path: Path, request_path: Path, *, input_dige
                                                 prefer_definition_headers=prefer_definition_headers,
                                                 prefer_lexical_dense_consensus=prefer_lexical_dense_consensus,
                                                 retrieval_alias=retrieval_alias, unique_alias_lexical=unique_alias_lexical,
-                                                han_path_hint=han_path_hint)
+                                                han_path_hint=han_path_hint, tantivy_recall=tantivy_recall,
+                                                _tantivy_receipt=tantivy_receipt)
         telemetry = embedder.device_execution_report()
         coverage = scoped_query_coverage(store, snapshot, decisions=decisions, returned_hits=len(hits), limit=limit,
                                          source_path=source_path, source_family=source_family,
@@ -2472,6 +2494,10 @@ def query_published_scope(snapshot_path: Path, request_path: Path, *, input_dige
             "result_schema": "newera-published-hybrid-query-v1",
             "retrieval_policy_schema": retrieval_policy.schema_version,
         }
+        if tantivy_recall:
+            from .tantivy_recall import with_sparse_branch
+
+            retrieval_policy = with_sparse_branch(retrieval_policy)
         effective_config = {
             "receipt_versions": receipt_versions,
             "runtime_binding": runtime_binding,
@@ -2496,11 +2522,13 @@ def query_published_scope(snapshot_path: Path, request_path: Path, *, input_dige
             "retrieval_alias_sha256": hashlib.sha256(retrieval_alias.encode()).hexdigest() if retrieval_alias else None,
             "unique_alias_lexical": unique_alias_lexical,
             "han_path_hint": han_path_hint,
+            **({"supplemental_retrieval": tantivy_receipt} if tantivy_recall else {}),
         }
         binding = {
             "route_id": "governed_product_scoped_hybrid_v1",
             "effective_config": effective_config,
-            "index_kind": "scoped_generation_fts_plus_dense",
+            "index_kind": ("scoped_generation_fts_plus_dense_and_tantivy" if tantivy_recall
+                           else "scoped_generation_fts_plus_dense"),
             "corpus_scope": {
                 "snapshot_id": snapshot["snapshot_id"],
                 "record_count": len(record_ids),
