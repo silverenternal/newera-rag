@@ -29,6 +29,8 @@ from starlette.responses import HTMLResponse, JSONResponse, Response
 from starlette.routing import Route
 
 from ..search import service
+from ..catalog import local_upload
+from ...runtime.context import current_runtime_context
 from ..jobs.store import QueuedContractMismatch
 from .ui import document
 
@@ -103,7 +105,6 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
     root = _private_directory(Path(artifact_dir))
     snapshot = Path(snapshot_path).resolve(strict=True) if snapshot_path is not None else None
     if catalog_database is None:
-        from ...runtime.context import current_runtime_context
         catalog_database = current_runtime_context().data_root / "training_data_catalog/governance.sqlite"
     catalog = Path(catalog_database).resolve(strict=False)
     if ((snapshot is not None and (not snapshot.is_file() or not expected_gpu_name))
@@ -122,6 +123,7 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
     index_publication_lock = Lock()
     preview_lock = Lock()
     commit_lock = Lock()
+    local_upload_lock = Lock()
     catalog_lock = Lock()
     candidate_preflight_lock = Lock()
 
@@ -288,6 +290,25 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
             new_only=body.get("new_only", False), source_family=body.get("source_family"),
             language=body.get("language"))
         return JSONResponse(result)
+
+    async def local_collections(request: Request) -> Response:
+        workspace = current_runtime_context().require_project_root()
+        return JSONResponse(await run_in_threadpool(local_upload.collections, workspace))
+
+    async def local_documents(request: Request) -> Response:
+        if not local_upload_lock.acquire(blocking=False):
+            return JSONResponse({"error": "local_upload_busy"}, status_code=409)
+        try:
+            body = await _body(request, max_bytes=2 * 1024 * 1024)
+            workspace = current_runtime_context().require_project_root()
+            command = local_upload.apply if request.url.path.endswith("/apply") else local_upload.review
+            return JSONResponse(await run_in_threadpool(command, workspace, catalog, body))
+        except local_upload.StaleUpload:
+            return JSONResponse({"error": "local_upload_review_changed"}, status_code=409)
+        except ValueError as error:
+            return JSONResponse({"error": "invalid_local_upload", "detail": str(error)}, status_code=422)
+        finally:
+            local_upload_lock.release()
 
     async def source_coverage(request: Request) -> Response:
         body = await _body(request)
@@ -1217,6 +1238,9 @@ def create_app(*, artifact_dir: Path, snapshot_path: Path | None, token: str, ex
         Route("/v1/scope/coverage/jobs", source_coverage_jobs, methods=["POST"]),
         Route("/v1/scope/coverage/jobs/{run_id}/plan", source_coverage_plan_read, methods=["GET"]),
         Route("/v1/scope/coverage/jobs/{run_id}", source_coverage_status, methods=["GET"]),
+        Route("/v1/local-upload/collections", local_collections, methods=["GET"]),
+        Route("/v1/local-upload/review", local_documents, methods=["POST"]),
+        Route("/v1/local-upload/apply", local_documents, methods=["POST"]),
         Route("/v1/import/sources", import_sources, methods=["POST"]),
         Route("/v1/import/preview", import_preview, methods=["POST"]),
         Route("/v1/import/preview/{preview_id}", import_preview_status, methods=["GET"]),

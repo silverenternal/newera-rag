@@ -1826,7 +1826,7 @@ class GovernanceStore:
         return " OR ".join(f'"{term.replace(chr(34), chr(34) * 2)}"' for term in unique)
 
     def ingest_record(self, record: dict[str, Any], decision: AccessDecision,
-                      chunks: Iterable[dict[str, Any]]) -> None:
+                      chunks: Iterable[dict[str, Any]], *, _in_transaction: bool = False) -> None:
         validate_record(record)
         if not decision.allowed:
             raise PermissionError("ingest access decision is denied")
@@ -1866,8 +1866,11 @@ class GovernanceStore:
         if not metadata["dataset_access_valid_until"]:
             raise PermissionError("record ingest requires the source-level grant expiry")
         conn = self.connection
+        if _in_transaction and not conn.in_transaction:
+            raise RuntimeError("local import requires an open catalog transaction")
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if not _in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             # The write lock may have blocked while the grant expired or policy changed.
             check_live_decision()
             normalized_chunks = list(chunks)
@@ -1906,7 +1909,8 @@ class GovernanceStore:
                 if old_metadata != metadata or old_chunks != comparable:
                     raise ValueError("immutable record revision differs; create a new upstream revision")
                 check_live_decision()
-                conn.commit()
+                if not _in_transaction:
+                    conn.commit()
                 return
             conn.execute("INSERT INTO records(id,dataset_id,record_id,upstream_revision,split,content_sha256,metadata_json,revoked) VALUES(?,?,?,?,?,?,?,0)",
                          (record["id"], record["dataset_id"], record["record_id"], record["upstream_revision"],
@@ -1921,9 +1925,11 @@ class GovernanceStore:
                                   {"record_sha256": record["content_sha256"],
                                    "chunk_count": len(normalized_chunks)})
             check_live_decision()
-            conn.commit()
+            if not _in_transaction:
+                conn.commit()
         except BaseException:
-            conn.rollback()
+            if not _in_transaction:
+                conn.rollback()
             raise
 
     def search(self, query: str, *, decisions: list[AccessDecision], purpose: Purpose | str,
@@ -3015,11 +3021,15 @@ class GovernanceStore:
                  "evidence": json.loads(row["evidence_json"])}
                 for row in self.connection.execute(sql, params)]
 
-    def revoke(self, subject_id: str, reason: str, event_id: str, created: str) -> list[dict[str, Any]]:
+    def revoke(self, subject_id: str, reason: str, event_id: str, created: str, *,
+               _in_transaction: bool = False) -> list[dict[str, Any]]:
         """Tombstone a record/dataset and return dependent run/checkpoint pairs."""
         conn = self.connection
+        if _in_transaction and not conn.in_transaction:
+            raise RuntimeError("local import requires an open catalog transaction")
         try:
-            conn.execute("BEGIN IMMEDIATE")
+            if not _in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
             inserted = conn.execute(
                 "INSERT OR IGNORE INTO revocations VALUES(?,?,?,?,?)",
                 (stable_id("revocation", {"subject": subject_id, "event": event_id}),
@@ -3052,10 +3062,12 @@ class GovernanceStore:
             if inserted:
                 self._bump_generation(subject_id, "revoked", created,
                                       {"event_id": event_id, "affected_checkpoints": affected})
-            conn.commit()
+            if not _in_transaction:
+                conn.commit()
             return affected
         except BaseException:
-            conn.rollback()
+            if not _in_transaction:
+                conn.rollback()
             raise
 
     def purge_revoked_content(self, subject_id: str, *, confirm: bool, created: str) -> dict[str, int]:

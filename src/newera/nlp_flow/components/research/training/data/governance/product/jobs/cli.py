@@ -279,6 +279,11 @@ def submit_import_commit(*, journal: JobStore, run_id: str, artifact_dir: Path, 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     subcommands = parser.add_subparsers(dest="action", required=True)
+    register_local = subcommands.add_parser(
+        "register-local", help="authorize a local document collection for time-limited content review"
+    )
+    register_local.add_argument("--dataset", required=True)
+    register_local.add_argument("--review-days", default=30, type=int)
     journal_inspect = subcommands.add_parser(
         "job-journal-inspect", help="read-only schema, integrity and migration preflight for a job journal"
     )
@@ -574,6 +579,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
+    if args.action == "register-local":
+        from ..catalog.local_upload import register
+
+        try:
+            result = register(args.dataset, args.review_days)
+        except (ValueError, OSError) as error:
+            parser.error(str(error))
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
     if args.action == "job-journal-inspect":
         print(json.dumps(inspect_job_journal(args.journal), ensure_ascii=False, sort_keys=True))
         return 0

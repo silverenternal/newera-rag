@@ -33,6 +33,12 @@ newera-governance-http --workspace "$PWD" \
 
 In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON file containing `endpoint` (for example `http://127.0.0.1:8765`), `token_file`, and `expected_snapshot_id`. **Test NewEra connection** checks the same authorized query and publication-read path used for repairs.
 
+## Import local documents
+
+Register a local-review collection with `newera-governance --workspace "$PWD" register-local --dataset lab-notes`. Open **接入本地资料** in the authenticated browser interface to add UTF-8 documents, source code, or digital PDFs. Preview the changes before applying, then open the committed records in CPU evidence preview. Install the `pdf` extra to enable PDF parsing. Existing references are retired when their content is replaced or explicitly withdrawn.
+
+See the [local ingestion guide and research](docs/local-ingestion.md).
+
 ## CPU evidence preview
 
 Start `newera-governance-http` with the usual private artifact directory and token file. Omit both `--snapshot` and `--expected-gpu-name` when you only need CPU lookups. This workflow uses your populated, authorized catalog and its ingested text chunks. It does not require a dense index, model weights, or a GPU.
