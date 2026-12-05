@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 from contextlib import nullcontext
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import fcntl
 import hashlib
@@ -13,6 +14,8 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from shutil import which
+import signal
 import subprocess
 import sys
 from time import monotonic
@@ -34,6 +37,16 @@ _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _LIMIT = 512 * 1024
 _TOTAL = 1024 * 1024
 _KIND = "local_upload_v1"
+_LANGUAGE = re.compile(r"(?:script/)?[A-Za-z][A-Za-z0-9_]{0,39}\Z")
+
+
+@dataclass(frozen=True)
+class DocumentPart:
+    text: str
+    source: dict
+
+    def text_sha256(self) -> str:
+        return hashlib.sha256(self.text.encode()).hexdigest()
 
 
 class StaleUpload(RuntimeError):
@@ -146,7 +159,64 @@ def _decode(value: object) -> bytes:
     return raw
 
 
-def _extract(name: str, raw: bytes, deadline: float) -> tuple[dict[str, str], int, str]:
+def capabilities() -> dict:
+    """Report optional extractors available on this machine."""
+    pdf = find_spec("pypdf") is not None
+    languages = []
+    if pdf and which("pdftoppm") and which("tesseract"):
+        try:
+            result = subprocess.run(["tesseract", "--list-langs"], capture_output=True, text=True,
+                                    timeout=2, check=True)
+            languages = sorted({line for line in result.stdout.splitlines()
+                                if _LANGUAGE.fullmatch(line) and line not in {"osd", "equ"}})
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return {"pdf_text": pdf, "pdf_tables": pdf and all(find_spec(module) is not None
+                                                        for module in ("pdfplumber", "pdfminer", "pypdfium2", "PIL")),
+            "ocr_languages": languages}
+
+
+def _pdf_options(value: object) -> dict:
+    if not isinstance(value, dict) or set(value) - {"tables", "ocr_languages"}:
+        raise ValueError("invalid PDF extraction options")
+    tables, languages = value.get("tables", False), value.get("ocr_languages", [])
+    if (type(tables) is not bool or not isinstance(languages, list) or len(languages) > 3
+            or any(not isinstance(lang, str) or not _LANGUAGE.fullmatch(lang) for lang in languages)
+            or len(set(languages)) != len(languages)):
+        raise ValueError("choose up to three distinct installed OCR languages")
+    return {"tables": tables, "ocr_languages": languages}
+
+
+def _extract_pdf(raw: bytes, deadline: float, options: dict) -> dict:
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        raise ValueError("PDF batch exceeded its extraction time limit")
+    try:
+        with subprocess.Popen([sys.executable, "-P", str(Path(__file__).with_name("local_upload_pdf.py")),
+                               json.dumps(options)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL, start_new_session=True) as process:
+            try:
+                result, _ = process.communicate(raw, timeout=min(30, remaining))
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.communicate()
+                raise
+            if process.returncode:
+                raise ValueError("PDF extraction failed or exceeded resource limits")
+    except (subprocess.SubprocessError, OSError) as error:
+        raise ValueError("PDF extraction timed out or could not run") from error
+    parsed = json.loads(result)
+    if "error" in parsed:
+        raise ValueError(parsed["error"])
+    if not parsed["parts"]:
+        raise ValueError("PDF has no extractable text; select an installed OCR language for scans")
+    return parsed
+
+
+def _extract(name: str, raw: bytes, deadline: float, options: dict) -> tuple[dict[str, DocumentPart], dict]:
     suffix = PurePosixPath(name).suffix.casefold()
     if suffix != ".pdf":
         try:
@@ -155,24 +225,23 @@ def _extract(name: str, raw: bytes, deadline: float) -> tuple[dict[str, str], in
             raise ValueError("document must be valid UTF-8") from error
         if not text.strip() or "\x00" in text:
             raise ValueError("text file is empty or contains NUL")
-        return {name: text}, 1, _TEXT[suffix]
-    if find_spec("pypdf") is None:
-        raise ValueError("PDF upload requires newera-rag[pdf]")
-    remaining = deadline - monotonic()
-    if remaining <= 0:
-        raise ValueError("PDF batch exceeded its extraction time limit")
-    try:
-        result = subprocess.run([sys.executable, "-P", str(Path(__file__).with_name("local_upload_pdf.py"))],
-                                input=raw, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                timeout=min(8, remaining), check=True)
-    except (subprocess.SubprocessError, OSError) as error:
-        raise ValueError("PDF has no text, is encrypted, or exceeds extraction limits") from error
-    parsed = json.loads(result.stdout)
-    return {f"{name}#page={page}": text for page, text in parsed["pages"]}, parsed["page_count"], "document"
+        return {name: DocumentPart(text, {})}, {"pages": 1, "kind": _TEXT[suffix]}
+    extracted = _extract_pdf(raw, deadline, options)
+    parts = {}
+    previews = []
+    for item in extracted["parts"]:
+        source = item["source"]
+        ref = f"{name}#page={source['page']}"
+        if "table" in source:
+            ref += f"&table={source['table']}"
+        parts[ref] = DocumentPart(item["text"], source)
+        previews.append({"ref": ref, "source": source, "sample": item["text"][:240]})
+    return parts, {"pages": extracted["page_count"], "kind": "document", "pdf_options": options,
+                   "page_report": extracted["report"], "extractions": previews}
 
 
-def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict]], str]:
-    if set(request) - {"dataset_id", "files", "withdraw", "approval"}:
+def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict[str, DocumentPart]]], str]:
+    if set(request) - {"dataset_id", "files", "withdraw", "approval", "pdf_options"}:
         raise ValueError("unknown local import field")
     dataset = request.get("dataset_id")
     files, withdraw = request.get("files", []), request.get("withdraw", [])
@@ -180,10 +249,12 @@ def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict]], str]:
             or not isinstance(files, list) or not isinstance(withdraw, list)
             or not 1 <= len(files) + len(withdraw) <= 12):
         raise ValueError("specify an upload collection and 1–12 changes")
-    prepared: dict[str, tuple[dict, dict]] = {}
+    options = _pdf_options(request.get("pdf_options", {}))
+    prepared = {}
     total = 0
     extracted_total = 0
-    deadline = monotonic() + 15
+    deadline = monotonic() + 40
+    available = None
     for item in files:
         if not isinstance(item, dict) or set(item) != {"name", "base64"}:
             raise ValueError("invalid upload file")
@@ -191,13 +262,21 @@ def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict]], str]:
         total += len(raw)
         if total > _TOTAL or name in prepared:
             raise ValueError("upload batch is too large or contains duplicate names")
-        pages, original_pages, kind = _extract(name, raw, deadline)
-        extracted_total += sum(len(text.encode()) for text in pages.values())
+        if PurePosixPath(name).suffix.casefold() == ".pdf":
+            if available is None:
+                available = capabilities()
+            if not available["pdf_text"]:
+                raise ValueError("PDF upload requires newera-rag[pdf]")
+            if options["tables"] and not available["pdf_tables"]:
+                raise ValueError("table extraction requires newera-rag[pdf-layout]")
+            if set(options["ocr_languages"]) - set(available["ocr_languages"]):
+                raise ValueError("OCR requires Poppler, Tesseract and the selected language data")
+        parts, metadata = _extract(name, raw, deadline, options)
+        extracted_total += sum(len(part.text.encode()) for part in parts.values())
         if extracted_total > _TOTAL:
             raise ValueError("extracted text batch exceeds the total limit")
-        parts_sha = _digest({ref: hashlib.sha256(text.encode()).hexdigest() for ref, text in pages.items()})
-        prepared[name] = ({"sha256": hashlib.sha256(raw).hexdigest(), "parts_sha256": parts_sha,
-                           "pages": original_pages, "kind": kind}, pages)
+        parts_sha = _digest({ref: [part.text_sha256(), part.source] for ref, part in parts.items()})
+        prepared[name] = ({"sha256": hashlib.sha256(raw).hexdigest(), "parts_sha256": parts_sha, **metadata}, parts)
     for value in withdraw:
         name = _name(value)
         if name in prepared:
@@ -206,22 +285,45 @@ def _prepare(request: dict) -> tuple[str, dict[str, tuple[dict, dict]], str]:
     return dataset, prepared, _digest({name: data for name, (data, _) in prepared.items()})
 
 
+def _legacy_payload(prepared: dict) -> str | None:
+    """Recognize the original payload identity when replaying a pre-layout receipt."""
+    previous = {}
+    for name, (metadata, parts) in prepared.items():
+        options = metadata.get("pdf_options", {})
+        if options.get("tables") or options.get("ocr_languages"):
+            return None
+        if metadata.get("withdraw"):
+            previous[name] = {"withdraw": True}
+        else:
+            previous[name] = {key: metadata[key] for key in ("sha256", "pages", "kind")}
+            previous[name]["parts_sha256"] = _digest({ref: part.text_sha256() for ref, part in parts.items()})
+    return _digest(previous)
+
+
 def _plan(store, dataset, prepared, registry_revision, payload):
     generation = store.generation() if store else 0
     changes = []
-    for name, (metadata, pages) in sorted(prepared.items()):
+    for name, (metadata, parts) in sorted(prepared.items()):
         rows = (store.connection.execute(
-            "SELECT id,record_id,content_sha256 FROM records WHERE dataset_id=? AND split='train' AND revoked=0 "
-            "AND json_extract(metadata_json,'$.local_upload_name')=? ORDER BY record_id LIMIT 25",
+            "SELECT id,record_id,content_sha256,json_extract(metadata_json,'$.document_source') AS document_source "
+            "FROM records WHERE dataset_id=? AND split='train' AND revoked=0 "
+            "AND json_extract(metadata_json,'$.local_upload_name')=? ORDER BY record_id LIMIT 57",
             (dataset, name),
         ).fetchall() if store else [])
         active = {row["record_id"]: row for row in rows}
-        if len(rows) > 24 or len(active) != len(rows):
+        if len(rows) > 56 or len(active) != len(rows):
             raise PermissionError("local upload has conflicting active revisions")
+        sources = {ref: json.loads(row["document_source"] or "{}") for ref, row in active.items()}
+        options = metadata.get("pdf_options")
+        if options is not None:
+            if not options["tables"] and any("table" in source for source in sources.values()):
+                raise ValueError("enable table extraction when replacing a PDF with existing tables")
+            if not options["ocr_languages"] and any(source.get("method") == "tesseract" and ref not in parts
+                                                     for ref, source in sources.items()):
+                raise ValueError("select an OCR language when replacing a PDF with existing scanned pages")
         updates, retained = [], []
-        for ref, text in pages.items():
-            sha = hashlib.sha256(text.encode()).hexdigest()
-            if ref in active and active[ref]["content_sha256"] == sha:
+        for ref, part in parts.items():
+            if ref in active and active[ref]["content_sha256"] == part.text_sha256() and sources[ref] == part.source:
                 retained.append(ref)
             else:
                 updates.append(ref)
@@ -229,8 +331,9 @@ def _plan(store, dataset, prepared, registry_revision, payload):
         removed = [active[ref]["id"] for ref in retired_refs]
         kind = ("withdraw" if removed else "absent") if metadata.get("withdraw") else (
             "unchanged" if not updates and not removed else "update" if rows else "add")
-        changes.append({"name": name, "operation": kind, **metadata, "parts": len(pages),
-                        "write": updates, "keep": retained, "retire": removed, "retire_sources": retired_refs})
+        changes.append({"name": name, "operation": kind, **metadata, "parts": len(parts),
+                        "write": updates, "keep": retained, "retire": removed, "retire_sources": retired_refs,
+                        "kept_records": [{"record_id": active[ref]["id"], "source": ref} for ref in retained]})
     plan = {"schema": "newera-local-upload-plan-v1", "dataset_id": dataset, "registry_sha256": registry_revision,
             "catalog_generation": generation, "payload_sha256": payload, "changes": changes}
     return {**plan, "approval": _digest(plan)}
@@ -264,19 +367,22 @@ def apply(root: Path, database: Path, request: dict) -> dict:
                          "(id TEXT PRIMARY KEY,dataset TEXT NOT NULL,payload TEXT NOT NULL,result TEXT NOT NULL)")
             prior = conn.execute("SELECT * FROM local_upload_receipts WHERE id=?", (approval,)).fetchone()
             if prior is not None:
-                if prior["dataset"] != dataset or prior["payload"] != payload:
+                if (prior["dataset"] != dataset or (prior["payload"] != payload
+                        and prior["payload"] != _legacy_payload(prepared))):
                     raise PermissionError("approval is bound to another upload")
                 conn.commit()
                 return {**json.loads(prior["result"]), "replayed": True}
             plan = _plan(store, dataset, prepared, revision, payload)
             if plan["approval"] != approval:
                 raise StaleUpload("local import changed after review")
-            ingested = []
+            ingested, kept = [], []
             for change in plan["changes"]:
                 name = change["name"]
-                _, pages = prepared[name]
+                _, parts = prepared[name]
+                kept.extend(change["kept_records"])
                 for ref in change["write"]:
-                    text = pages[ref]
+                    part = parts[ref]
+                    text = part.text
                     record = {"dataset_id": dataset, "record_id": ref, "local_upload_name": name,
                               "source_url": f"urn:newera:local-upload:{dataset}:{quote(ref, safe='')}",
                               "upstream_revision": f"local-{plan['catalog_generation']}-{hashlib.sha256(text.encode()).hexdigest()}",
@@ -285,6 +391,8 @@ def apply(root: Path, database: Path, request: dict) -> dict:
                               "allowed_uses": [Purpose.AUDIT_CONTENT_REVIEW.value], "access_valid_until": expiry,
                               "source_grant_evidence": f"urn:newera:local-review:{dataset}",
                               "source_grant_sha256": _digest({"dataset": dataset, "expiry": expiry}), "content": text}
+                    if part.source:
+                        record["document_source"] = part.source
                     language = _LANGUAGES.get(PurePosixPath(name).suffix.casefold())
                     if language:
                         record["language"] = language
@@ -300,7 +408,7 @@ def apply(root: Path, database: Path, request: dict) -> dict:
             if _dataset(root, dataset) != (revision, expiry):
                 raise PermissionError("dataset authorization changed during upload")
             result = {"schema": "newera-local-upload-receipt-v1", "approval": approval,
-                      "dataset_id": dataset, "catalog_generation": store.generation(), "records": ingested,
+                      "dataset_id": dataset, "catalog_generation": store.generation(), "records": ingested, "kept_records": kept,
                       "retired": sum(len(row["retire"]) for row in plan["changes"]),
                       "unchanged_parts": sum(len(row["keep"]) for row in plan["changes"]), "replayed": False}
             conn.execute("INSERT INTO local_upload_receipts VALUES (?,?,?,?)",

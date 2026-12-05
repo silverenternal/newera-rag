@@ -9,6 +9,7 @@ from .preview_ranking import digest
 from .symbol import validate_included_record_ids
 
 _SCHEMA = "newera-evidence-pack-v1"
+_PORTABLE_SCHEMA = "newera-evidence-pack-v2"
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 
 
@@ -17,7 +18,10 @@ def _hash(text: str) -> str:
 
 
 def _citation(row: dict) -> dict:
-    return {key: row["citation"].get(key) for key in ("record_id", "source_url", "upstream_revision", "license")}
+    citation = {key: row["citation"].get(key) for key in ("record_id", "source_url", "upstream_revision", "license")}
+    if "document_source" in row["citation"]:
+        citation["document_source"] = row["citation"]["document_source"]
+    return citation
 
 
 def _span(row: dict, excerpt: str, offset: int) -> dict:
@@ -27,17 +31,19 @@ def _span(row: dict, excerpt: str, offset: int) -> dict:
             "excerpt_sha256": _hash(excerpt), "citation": _citation(row)}
 
 
-def _assemble(spans: list[dict], scope: str, queries: list[str]) -> dict:
+def _assemble(spans: list[dict], scope: str, queries: list[str], *, portable: bool = False) -> dict:
     source_groups: dict[str, list[str]] = {}
     for span in spans:
         source_groups.setdefault(span["record_stable_id"], []).append(span["chunk_id"])
-    content = {"schema": _SCHEMA, "scope_sha256": scope, "query_sha256": digest(queries),
+    if portable:
+        scope = digest(sorted((span["record_stable_id"], span["chunk_id"], span["chunk_sha256"]) for span in spans))
+    content = {"schema": _PORTABLE_SCHEMA if portable else _SCHEMA, "scope_sha256": scope, "query_sha256": digest(queries),
                "spans": spans, "source_groups": source_groups,
                "excerpt_bytes": sum(len(span["excerpt"].encode()) for span in spans)}
     return {**content, "pack_sha256": digest(content)}
 
 
-def build(rows: list[dict], queries: list[str], scope: str, budget: int) -> dict:
+def build(rows: list[dict], queries: list[str], scope: str, budget: int, *, portable: bool = False) -> dict:
     """Distribute the excerpt budget across sources before taking extra anchors."""
     primary, remaining, seen = [], [], set()
     for row in rows:
@@ -59,7 +65,7 @@ def build(rows: list[dict], queries: list[str], scope: str, budget: int) -> dict
         if excerpt:
             spans.append(_span(row, excerpt, offset))
             available -= len(excerpt.encode())
-    return _assemble(spans, scope, queries)
+    return _assemble(spans, scope, queries, portable=portable)
 
 
 def verify(root, database, body: dict[str, Any]) -> dict:
@@ -70,13 +76,23 @@ def verify(root, database, body: dict[str, Any]) -> dict:
     dataset, pack = body["dataset_id"], body["pack"]
     records = validate_included_record_ids(body["record_ids"])
     if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256 or not isinstance(pack, dict)
-            or pack.get("schema") != _SCHEMA or not isinstance(pack.get("spans"), list)
+            or pack.get("schema") not in (_SCHEMA, _PORTABLE_SCHEMA) or not isinstance(pack.get("spans"), list)
             or not 1 <= len(pack["spans"]) <= 25 or not isinstance(pack.get("query_sha256"), str)
             or not _DIGEST.fullmatch(pack["query_sha256"])):
         raise ValueError("invalid evidence package")
+    portable = pack["schema"] == _PORTABLE_SCHEMA
+    if portable:
+        cited = []
+        for span in pack["spans"]:
+            if not isinstance(span, dict) or not isinstance(span.get("record_stable_id"), str):
+                raise ValueError("invalid evidence span")
+            cited.append(span["record_stable_id"])
+        if not set(cited).issubset(records):
+            raise PermissionError("evidence includes records outside the submitted selection")
+        records = sorted(set(cited))
     with authorized_chunks(root, database, dataset, records) as (_, _, chunks, scope):
         by_id = {row["id"]: row for row in chunks}
-        if scope != pack.get("scope_sha256"):
+        if not portable and scope != pack.get("scope_sha256"):
             raise PermissionError("evidence scope changed; rebuild the package")
         spans = []
         for submitted in pack["spans"]:
@@ -96,7 +112,7 @@ def verify(root, database, body: dict[str, Any]) -> dict:
             spans.append(expected)
         if len({span["chunk_id"] for span in spans}) != len(spans):
             raise ValueError("duplicate evidence chunk")
-        expected = _assemble(spans, scope, [])
+        expected = _assemble(spans, scope, [], portable=portable)
         expected["query_sha256"] = pack["query_sha256"]
         expected["pack_sha256"] = digest({key: value for key, value in expected.items() if key != "pack_sha256"})
         if expected != pack or expected["excerpt_bytes"] > 8192:

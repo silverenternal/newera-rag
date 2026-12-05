@@ -35,15 +35,15 @@ In Model Maven, set `MODEL_MAVEN_NEWERA_CONFIG` to an absolute path to a JSON fi
 
 ## Import local documents
 
-Register a local-review collection with `newera-governance --workspace "$PWD" register-local --dataset lab-notes`. Open **接入本地资料** in the authenticated browser interface to add UTF-8 documents, source code, or digital PDFs. Preview the changes before applying, then open the committed records in CPU evidence preview. Install the `pdf` extra to enable PDF parsing. Existing references are retired when their content is replaced or explicitly withdrawn.
+Register a local-review collection with `newera-governance --workspace "$PWD" register-local --dataset lab-notes`. Open **接入本地资料** in the authenticated browser interface to add documents, source code, PDFs with ruled tables, or scanned PDFs with local OCR. Review the extracted pages, tables and proposed changes, then search the committed batch and verify or download its evidence. Install the `pdf` extra for PDF text or `pdf-layout` for table extraction. OCR uses Poppler, Tesseract and locally installed language data. Existing references are retired when their content is replaced or explicitly withdrawn.
 
-See the [local ingestion guide and research](docs/local-ingestion.md).
+See [the document evidence workflow and research](docs/document-evidence.md) and the [local ingestion setup](docs/local-ingestion.md).
 
 ## CPU evidence preview
 
 Start `newera-governance-http` with the usual private artifact directory and token file. Omit both `--snapshot` and `--expected-gpu-name` when you only need CPU lookups. This workflow uses your populated, authorized catalog and its ingested text chunks. It does not require a dense index, model weights, or a GPU.
 
-In **来源发现与导入**, choose **所有已授权记录**, discover and select records, then open **CPU 证据速查**. NewEra runs SQLite FTS over an in-memory index of the selected chunks. Enable optional Tantivy to include Chinese partial words and typo-tolerant matching. Each hit shows its source, character offsets and digest, with a button for copying its source reference. The preview does not create a hybrid publication or change the active snapshot.
+In **检索范围**, choose **所有已授权记录**, discover and select records, then open **检索原文**. NewEra runs SQLite FTS over an in-memory index of the selected chunks. Enable optional Tantivy to include Chinese partial words and typo-tolerant matching. Each hit shows its source, character offsets and digest, with a button for copying its source reference. The preview does not create a hybrid publication or change the active snapshot.
 
 API clients can use `POST /v1/query/preview` with `dataset_id`, `record_ids`, `query`, optional `limit`, and optional `tantivy_recall`. Set `lookup_mode` to `text`, `path`, or `symbol`. Path and symbol searches accept `fuzzy_lookup: true` when RapidFuzz is installed. Set `include_context: true` to include adjacent chunks from the same record. Search covers up to 100 explicitly selected audit records, 2,048 chunks, and 8 MiB of text per request. Narrow the selection if the scope exceeds those limits.
 
@@ -55,7 +55,7 @@ The optional API fields are `contextual_index`, `query_aliases`, `max_per_record
 
 ### Three-engine CPU lab and evidence packages
 
-Install `python -m pip install '.[governance-web,tantivy,bm25s]'` and restart NewEra to enable the two optional sparse adapters. In **CPU 证据速查**, opt into BM25S to add its candidates to NewEra's fusion. It uses local Unicode normalization and Han bigrams, sharing one in-memory index across a primary query and its aliases.
+Install `python -m pip install '.[governance-web,tantivy,bm25s]'` and restart NewEra to enable the two optional sparse adapters. In **检索原文**, opt into BM25S to add its candidates to NewEra's fusion. It uses local Unicode normalization and Han bigrams, sharing one in-memory index across a primary query and its aliases.
 
 Open **CPU 引擎对照** with the records selected. Enter up to eight questions, one per line, or a JSON array such as `[{"query":"梯度裁剪","grades":{"<selected record ID>":2}}]`. Choose engines and run the experiment. The comparison keeps one authorized corpus, reports per-engine cost and record-level rank, and computes metrics for questions with explicit grades. **导出引擎对照 JSON** includes the scope fingerprint and per-question ranks. API clients can use `POST /v1/query/cpu-lab` with `dataset_id`, `record_ids`, `cases`, `engines`, and `cutoff`.
 

@@ -173,3 +173,111 @@ def test_collection_permissions_are_current(workspace, tmp_path):
     assert not checked(client.get("/v1/local-upload/collections"))["collections"]
     checked(post(client, "apply", **pending), 403)
     checked(post(client, "review", dataset_id="ordinary", files=[file("draft.md", b"text")]), 403)
+
+
+def mixed_document():
+    from PIL import Image, ImageDraw, ImageFont
+    from pypdf import PdfReader, PdfWriter
+
+    raster = Image.new("RGB", (1040, 410), "white")
+    draw = ImageDraw.Draw(raster)
+    try:
+        font = ImageFont.load_default(size=64)
+    except TypeError:
+        pytest.skip("scalable Pillow test font required")
+    draw.text((65, 130), "Vermilion protocol 2026", font=font, fill="black")
+    draw.text((65, 230), "Calibration accepted", font=font, fill="black")
+    image_pdf = BytesIO()
+    raster.save(image_pdf, format="PDF", resolution=130)
+    writer = PdfWriter()
+    writer.append(PdfReader(BytesIO(pdf("Digital handbook"))))
+    writer.append(PdfReader(image_pdf))
+    result = BytesIO()
+    writer.write(result)
+    return result.getvalue()
+
+
+def test_ocr_page_evidence_survives_unrelated_import_and_fails_after_withdrawal(workspace):
+    pytest.importorskip("pypdf")
+    pytest.importorskip("PIL")
+    client, _ = workspace
+    observed = checked(client.get("/v1/local-upload/capabilities"))
+    languages = [name for name in ("eng", "afr") if name in observed["ocr_languages"]]
+    if not languages:
+        pytest.skip("Poppler and English or Afrikaans Tesseract data required")
+    upload = file("scan.pdf", mixed_document())
+    plain, _ = stage(client, files=[upload])
+    assert plain["changes"][0]["page_report"][1]["warnings"] == ["no_text_layer"]
+    settings = {"ocr_languages": languages[:1]}
+    plan, staged = stage(client, files=[upload], pdf_options=settings)
+    report = plan["changes"][0]
+    assert [page["method"] for page in report["page_report"]] == ["pdf_text", "tesseract"]
+    scan = report["extractions"][1]
+    assert scan["source"]["page"] == 2 and 0 < scan["source"]["mean_word_confidence"] <= 100
+    assert scan["source"]["bbox_units"] == "page_fraction" and "Vermilion" in scan["sample"]
+    receipt = checked(post(client, "apply", **staged))
+    ids = [row["record_id"] for row in receipt["records"]]
+    query = {"dataset_id": "lab", "record_ids": ids, "query": "Vermilion",
+             "document_kind": "tesseract", "evidence_budget": 512}
+    evidence = checked(client.post("/v1/query/preview", json=query))
+    assert len(evidence["hits"]) == 1
+    pack = evidence["evidence_pack"]
+    assert pack["spans"][0]["citation"]["document_source"] == scan["source"]
+    descriptor = {"dataset_id": "lab", "record_ids": ids, "pack": pack}
+    verify = "/v1/query/verify-evidence-pack"
+    _, unrelated = stage(client, files=[file("aside.txt", b"Added separately")])
+    checked(post(client, "apply", **unrelated))
+    assert checked(client.post(verify, json=descriptor))["verified_spans"] == 1
+    checked(post(client, "review", files=[upload]), 422)
+    _, withdraw = stage(client, withdraw=["scan.pdf"])
+    checked(post(client, "apply", **withdraw))
+    checked(client.post(verify, json=descriptor), 403)
+
+
+def table_pdf():
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import DecodedStreamObject, NameObject
+
+    writer = PdfWriter(clone_from=PdfReader(BytesIO(pdf("Sheet"))))
+    page = writer.pages[0]
+    stream = DecodedStreamObject()
+    stream.set_data(b"""0.6 w
+10 20 m 180 20 l S 10 45 m 180 45 l S 10 70 m 180 70 l S
+10 20 m 10 70 l S 100 20 m 100 70 l S 180 20 m 180 70 l S
+BT /F1 10 Tf 15 54 Td (Material) Tj ET
+BT /F1 10 Tf 109 54 Td (Yield) Tj ET
+BT /F1 10 Tf 15 29 Td (Indigo) Tj ET
+BT /F1 10 Tf 109 29 Td (94 percent) Tj ET
+""")
+    page.replace_contents(stream)
+    buffer = BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def test_pdf_table_is_searchable_and_reconstructed_through_authorized_endpoint(workspace):
+    pytest.importorskip("pypdf")
+    pytest.importorskip("pdfplumber")
+    client, _ = workspace
+    assert checked(client.get("/v1/local-upload/capabilities"))["pdf_tables"]
+    upload = file("measurements.pdf", table_pdf())
+    plan, staged = stage(client, files=[upload], pdf_options={"tables": True})
+    page, table = plan["changes"][0]["extractions"]
+    assert page["source"]["method"] == "pdf_text"
+    assert table["source"]["page"] == 1 and table["source"]["table"] == 1
+    receipt = checked(post(client, "apply", **staged))
+    ids = [row["record_id"] for row in receipt["records"]]
+    result = checked(client.post("/v1/query/preview", json={"dataset_id": "lab", "record_ids": ids,
+                                                            "query": "Indigo", "document_kind": "pdfplumber"}))
+    hit, = result["hits"]
+    assert hit["citation"]["document_source"]["bbox_units"] == "pdf_points"
+    ref = {"dataset_id": "lab", "record_id": hit["record_stable_id"]}
+    rows = checked(client.post("/v1/query/table", json=ref))["rows"]
+    assert rows == [["Material", "Yield"], ["Indigo", "94 percent"]]
+    _, same = stage(client, files=[upload], pdf_options={"tables": True})
+    unchanged = checked(post(client, "apply", **same))
+    assert [row["record_id"] for row in unchanged["kept_records"]] == ids
+    checked(post(client, "review", files=[upload]), 422)
+    _, withdraw = stage(client, withdraw=["measurements.pdf"])
+    checked(post(client, "apply", **withdraw))
+    checked(client.post("/v1/query/table", json=ref), 403)

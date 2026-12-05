@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import csv
 import hashlib
+from io import StringIO
 from collections import defaultdict
 from contextlib import contextmanager
 from time import monotonic
@@ -69,20 +71,22 @@ def authorized_chunks(root: Path, database: Path, dataset: str, record_ids: list
 def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     start = monotonic()
     if set(request) - {"dataset_id", "record_ids", "query", "limit", "tantivy_recall", "lookup_mode", "fuzzy_lookup", "include_context",
-                       "contextual_index", "query_aliases", "max_per_record", "suppress_overlap", "bm25s_recall", "evidence_budget"}:
+                       "contextual_index", "query_aliases", "max_per_record", "suppress_overlap", "bm25s_recall", "evidence_budget", "document_kind"}:
         raise ValueError("unknown CPU preview field")
     dataset = request.get("dataset_id")
     query, limit = request.get("query"), request.get("limit", 10)
     use_tantivy = request.get("tantivy_recall", False)
     bm25s_recall = request.get("bm25s_recall", False)
     evidence_budget = request.get("evidence_budget")
+    document_kind = request.get("document_kind", "all")
     mode, fuzzy = request.get("lookup_mode", "text"), request.get("fuzzy_lookup", False)
     include_context = request.get("include_context", False)
     contextual = request.get("contextual_index", False)
     aliases = request.get("query_aliases", [])
     per_record = request.get("max_per_record")
     suppress_overlap = request.get("suppress_overlap", False)
-    if (type(contextual) is not bool or type(suppress_overlap) is not bool
+    if (document_kind not in ("all", "pdf_text", "tesseract", "pdfplumber")
+            or type(contextual) is not bool or type(suppress_overlap) is not bool
             or (per_record is not None and (type(per_record) is not int or not 1 <= per_record <= 25))
             or not isinstance(aliases, list) or len(aliases) > 3
             or any(not isinstance(alias, str) or not alias.strip() or len(alias) > 128 for alias in aliases)):
@@ -101,6 +105,8 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
     depth = min(len(record_ids) * 25, 100) if per_record is not None or suppress_overlap else limit
     depth = max(depth, limit)
     with authorized_chunks(root, database, dataset, record_ids) as (store, generation, chunks, scope):
+        if document_kind != "all":
+            chunks = [row for row in chunks if row["citation"].get("document_source", {}).get("method") == document_kind]
         supplemental = None
         matches: dict[str, dict] = {}
         if mode == "text":
@@ -151,16 +157,46 @@ def search(root: Path, database: Path, request: dict[str, Any]) -> dict:
         if evidence_budget is not None:
             from .evidence_pack import build
 
-            pack = build([by_id[key] for key in keys], queries, scope, evidence_budget)
+            pack = build([by_id[key] for key in keys], queries, scope, evidence_budget, portable=True)
         return {"schema": "newera-cpu-evidence-preview-v1", "catalog_generation": generation,
                 "dataset_id": dataset, "selected_records": len(record_ids), "searched_chunks": len(chunks),
                 "supplemental_retrieval": supplemental, "engine_receipts": engine_receipts,
                 "evidence_pack": pack, "lookup_mode": mode,
                 "retrieval_receipt": {"scope_sha256": scope,
                     "query_sha256": preview_ranking.digest(queries), "contextual_index": contextual,
-                    "query_count": len(queries), "candidate_depth": depth,
+                    "query_count": len(queries), "candidate_depth": depth, "document_kind": document_kind,
                     "branch_counts": {branch: len(ids) for branch, ids in ranks.items()},
                     "suppressed": suppressed, "elapsed_ms": round((monotonic() - start) * 1000, 2)},
                 "hits": [{**by_id[key], "branch_ranks": branch_ranks[key],
                           **({"lookup": matches[key]} if key in matches else {}),
                           **({"context": contexts[key]} if key in contexts else {})} for key in keys]}
+
+def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
+    """Reconstruct one authorized table from the original, overlapping chunks."""
+    if set(body) != {"dataset_id", "record_id"} or not isinstance(body["dataset_id"], str):
+        raise ValueError("provide a dataset and table record ID")
+    dataset = body["dataset_id"]
+    records = validate_included_record_ids([body["record_id"]])
+    with authorized_chunks(root, database, dataset, records) as (store, _, chunks, _):
+        chunks.sort(key=lambda row: row["start_char"])
+        source = chunks[0]["citation"].get("document_source", {}) if chunks else {}
+        if source.get("method") != "pdfplumber" or "table" not in source:
+            raise ValueError("record is not an extracted table")
+        text = ""
+        for row in chunks:
+            start, end = row["start_char"], row["end_char"]
+            if start > len(text) or end - start != len(row["content"]):
+                raise PermissionError("table source does not form a contiguous record")
+            overlap = min(len(text), end) - start
+            if text[start:start + overlap] != row["content"][:overlap]:
+                raise PermissionError("table chunk overlap does not match the record")
+            text += row["content"][overlap:]
+        manifest, = store.searchable_records({dataset}, record_ids=records)
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        if sha != manifest["content_sha256"] or len(text.encode()) > 16 * 1024:
+            raise PermissionError("table content does not match the source digest")
+        rows = list(csv.reader(StringIO(text, newline="")))
+        if len(rows) != source["rows"] or max(map(len, rows), default=0) != source["columns"]:
+            raise PermissionError("table structure does not match the source")
+        return {"schema": "newera-table-evidence-v1", "source": source,
+                "citation": chunks[0]["citation"], "rows": rows, "content_sha256": sha}

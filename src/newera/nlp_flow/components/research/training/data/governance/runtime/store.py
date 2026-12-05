@@ -1811,6 +1811,8 @@ class GovernanceStore:
             "source_char_range": [row["start_char"], row["end_char"]],
             "chunk_sha256": row["content_sha256"],
         }
+        if metadata.get("local_upload_name") and isinstance(metadata.get("document_source"), dict):
+            item["citation"]["document_source"] = metadata["document_source"]
         if include_quality:
             item["citation"].update(self._quality_metadata(row["record_stable_id"], metadata))
         return item
