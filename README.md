@@ -39,6 +39,8 @@ Register a local-review collection with `newera-governance --workspace "$PWD" re
 
 See the [document evidence workflow](docs/document-evidence.md), [scanned tables and cell references](docs/scan-table-evidence.md), [complex tables and cross-page evidence](docs/complex-table-evidence.md), and [local ingestion setup](docs/local-ingestion.md).
 
+[Model engineering with document evidence](docs/model-maven-evidence.md) describes the Model Maven bridge and same-row table lookup.
+
 ## CPU evidence preview
 
 Start `newera-governance-http` with the usual private artifact directory and token file. Omit both `--snapshot` and `--expected-gpu-name` when you only need CPU lookups. This workflow uses your populated, authorized catalog and its ingested text chunks. It does not require a dense index, model weights, or a GPU.

@@ -492,3 +492,22 @@ def test_adjacent_table_candidates_and_cross_page_evidence(workspace):
     _, revoke = stage(client, withdraw=["continued.pdf"])
     checked(post(client, "apply", **revoke))
     checked(client.post(verify, json=descriptor), 403)
+
+
+def test_document_rows_match_terms_within_one_authorized_row(workspace):
+    pytest.importorskip("pypdf")
+    pytest.importorskip("pdfplumber")
+    client, _ = workspace
+    _, draft = stage(client, files=[file("design.pdf", table_pdf())], pdf_options={"tables": True})
+    receipt = checked(post(client, "apply", **draft))
+    ids = [entry["record_id"] for entry in receipt["records"]]
+    scope = {"dataset_id": "lab", "record_ids": ids}
+    path = "/v1/query/table/rows"
+    assert not checked(client.post(path, json={**scope, "query": "Material Indigo"}))["rows"]
+    row, = checked(client.post(path, json={**scope, "query": "Indigo 94"}))["rows"]
+    assert [(cell["row"], cell["column"], cell["text"]) for cell in row["cells"]] == [
+        (2, 1, "Indigo"), (2, 2, "94 percent"),
+    ]
+    _, withdraw = stage(client, withdraw=["design.pdf"])
+    checked(post(client, "apply", **withdraw))
+    checked(client.post(path, json={**scope, "query": "Indigo"}), 403)

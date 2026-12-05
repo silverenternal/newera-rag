@@ -264,3 +264,41 @@ def read_table(root: Path, database: Path, body: dict[str, Any]) -> dict:
         if "record_ids" in body:
             table["continuations"] = _continuations(store, dataset, table, record_id, chunks)
         return table
+
+
+def search_table_rows(root: Path, database: Path, body: dict[str, Any]) -> dict:
+    """Match the whole query within one authorized row, returning source coordinates."""
+    import re
+
+    if set(body) - {"dataset_id", "record_ids", "query", "limit"}:
+        raise ValueError("unknown table row lookup field")
+    dataset, query = body.get("dataset_id"), body.get("query")
+    record_ids = validate_included_record_ids(body.get("record_ids"))
+    limit = body.get("limit", 12)
+    if (not isinstance(dataset, str) or not 1 <= len(dataset) <= 256
+            or not isinstance(query, str) or not 1 <= len(query.strip()) <= 256
+            or type(limit) is not int or not 1 <= limit <= 25):
+        raise ValueError("invalid table row lookup")
+    tokenize = lambda text: set(re.findall(r"[^\W_]+", text.casefold()))
+    terms = tokenize(query)
+    if not terms or len(terms) > 24:
+        raise ValueError("provide up to 24 search terms")
+    with authorized_chunks(root, database, dataset, record_ids) as (store, _, chunks, scope):
+        grouped = defaultdict(list)
+        for chunk in chunks:
+            if "table" in chunk["citation"].get("document_source", {}):
+                grouped[chunk["record_stable_id"]].append(chunk)
+        results = []
+        for key, group in grouped.items():
+            table = reconstruct_table(store, dataset, key, group)
+            for number, row in enumerate(table["rows"], 1):
+                if not terms.issubset(tokenize(" ".join(row))):
+                    continue
+                cells = [{"row": number, "column": index, "text": value[:512], "truncated": len(value) > 512}
+                         for index, value in enumerate(row, 1) if value.strip()]
+                results.append({"record_id": key, "source": table["source"],
+                                "label": table["citation"]["record_id"], "row": number, "cells": cells})
+        results.sort(key=lambda row: (row["label"], row["row"], row["record_id"]))
+        return {"schema": "newera-table-row-results-v1", "dataset_id": dataset,
+                "scope_sha256": scope, "searched_tables": len(grouped),
+                "total_matches": len(results), "rows": results[:limit]}
